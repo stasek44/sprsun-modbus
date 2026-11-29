@@ -50,8 +50,6 @@ Go to **Settings** → **Devices & Services** → **Add Integration** → **SPRS
 | **Enable Derived Sensors** | `False` | Optional calculated sensors: filtered ambient, Delta T, ECO targets, defrost & 24h counters |
 | **Enable Expert Settings** | `False` | Optional factory parameters in `box` mode; factory reset registers remain locked |
 
-> Options can be changed anytime via **Configure** on the integration card.
-
 ---
 
 ## Key Features
@@ -63,7 +61,7 @@ Go to **Settings** → **Devices & Services** → **Add Integration** → **SPRS
 - Optional derived sensors, 24h counters, and defrost diagnostics
 - Optional expert parameters with safety locks
 
-👉 See **[Features & Entity Organization](docs/FEATURES.md)** for details.
+See **[Features & Entity Organization](docs/FEATURES.md)** for details.
 
 ---
 
