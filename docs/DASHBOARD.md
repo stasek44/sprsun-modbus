@@ -43,7 +43,7 @@ For the `Detailed`, `Diagnostics`, and `Optimization` views to show calculated m
    strategy:
      type: custom:sprsun
    ```
-   *(Optional fields under `strategy:`: `entry_id` if you run multiple heat pumps, or `language: en` / `pl` to override your HA profile language.)*
+   *(Optional fields under `strategy:`: `entry_id` if you run multiple heat pumps, `language: en` / `pl` to override your HA profile language, or `power_entity: sensor.my_power_meter` to overlay an external power meter onto the Optimization correlation chart and summary.)*
 
 ### 3. Add the Compact Control Card to an Existing Dashboard
 In any Sections view, click **Edit → + Add Section** and choose **SPRSUN — Quick Control** (`strategy: type: custom:sprsun-control`).
@@ -59,11 +59,11 @@ In any Sections view, click **Edit → + Add Section** and choose **SPRSUN — Q
 
 | Symptom / Metric | What It Means in Plain Language | Recommended Adjustment |
 | :--- | :--- | :--- |
-| **Supply vs ECO Curve** is high (`+5°C`+) or rooms are overheated | Every **1°C** higher water temp costs **~2–3% more electricity** | Lower `P01` (or tune `E13–E16` curve points downward by 1–2°C) |
+| **Return vs ECO Curve** is high (`+3°C`+) or rooms are overheated | Every **1°C** higher water temp costs **~2–3% more electricity** (CHICO regulates return water in `P07 = Economic`) | Lower `E13–E16` curve points downward by 1–2°C (or `P01` when `P07 = Normal/Night`) |
 | **Compressor Cycle Duration** `< 15 min` (frequent ON/OFF) | Short-cycling wastes startup power and wears the compressor | Increase Heating Hysteresis `P03` (e.g. `2°C -> 4°C`) and check `G03` min restart delay (`5–10 min`) |
 | **DHW Setpoint `P04` > 50°C** | Heating hot water above 50°C sharply lowers heat pump COP | Target **45–48°C** for daily DHW and rely on weekly **Antilegionella** (`60°C+`) |
 | **Electric Heater (`OUT4` / `OUT12`) turns ON** | Resistive heating runs at `COP = 1.0` (3–4x costlier than compressor) | Lower `G05` / `G07` ambient thresholds to `-10..-15°C` and raise delays `G06` / `G08` to `45–60 min` |
-| **Water Delta T `< 2°C`** with high pump `%` | Circulation pump wastes power or water circulates too fast | Set `G02 = Demand` or `Normal`, raise `G04` Target Delta T (aim for `3–5°C` floor / `5–8°C` radiators), or check `[EXPERT] F16/F17` |
+| **Water Delta T `< 2°C`** with high pump `%` | Circulation pump wastes power or water circulates too fast | Set `G02 = Demand` or `Normal`, tune `G04` Target Delta T (`5–30°C` range; e.g. `5–6°C` for floor heating), or check `[EXPERT] F16/F17` |
 | **Water Delta T `> 7.5°C`** or **Condenser Approach `> 6°C`** | Restricted water flow raises condensing pressure and cuts COP | Clean the Y-strainer, bleed air, open radiator/manifold loops |
 | **Expensive peak-tariff / PV wasted** | Heating DHW at cold night peaks costs more than sunny midday | Use `Timeband 1–3` (`[EXPERT]`) or HA automations to boost DHW at midday (higher outdoor temp = higher COP + solar surplus) |
 
@@ -81,7 +81,7 @@ Every defrost reverses the cycle and pulls heat **out of your house** to melt ic
 
 ### C. Understanding Sensor Filtering & Normal Defrost Transients
 
-- **Filtered Outdoor Temp (`ambient_temp_filtered`):** Holds the pre-defrost outdoor reading during defrost and keeps holding post-defrost until `7 minutes` of **outdoor fan runtime** accumulate (or a `45-minute` wall-clock cap if the unit stays idle), so warm stagnant air around the casing does not trigger fake positive temperature spikes.
-- **Frost Buildup (`coil_ambient_delta`):** Clamped to `0.0 °C` during active defrost and whenever `coil_temp >= ambient_temp_filtered` (preventing negative `-40 °C` spikes when defrost heats the coil). Rising values `4 -> 10 °C` during heating reflect real frost buildup and are charted separately from raw `Coil Temp`.
+- **Filtered Outdoor Temp (`ambient_temp_filtered_enhanced`):** Holds the pre-defrost and pre-idle outdoor reading whenever the outdoor fan is off (defrost or idle/standby up to 4 hours, while still tracking real cooling), then keeps holding until `7 minutes` of **outdoor fan runtime** accumulate so warm stagnant air around the casing does not trigger fake positive temperature spikes.
+- **Frost Buildup (`coil_ambient_delta`):** Clamped to `0.0 °C` during active defrost and whenever `coil_temp >= ambient_temp_filtered_enhanced` (preventing negative `-40 °C` spikes when defrost heats the coil). Under clean-coil load (`55–70 Hz`), `4–7 °C` is normal; rising values toward `8–10 °C` during a heating cycle reflect real frost buildup and are charted alongside compressor Hz and power on the Optimization correlation chart.
 - **Negative `Water Delta T` & `Condenser Approach` during Defrost:** Kept raw for true telemetry — negative values during reverse-cycle defrost are expected (heat is drawn from heating water to melt frost), and the Live Assistant suppresses low-delta warnings automatically during defrost/startup transients.
 - **Optional Smoothing in HA:** Raw Modbus values (`±1 Hz` compressor steps, `±0.1 °C` sensor quantization, defrost-cycle `Estimated Power` peaks) are intentionally left unfiltered; if you want smoother trend lines, add Home Assistant's built-in `filter` or `statistics` helper (`time_simple_moving_average`, 1–3 min) on the UI side.

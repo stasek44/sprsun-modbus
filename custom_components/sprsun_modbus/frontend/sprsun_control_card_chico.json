@@ -136,7 +136,7 @@
           "icon": "mdi:water-boiler"
         },
         {
-          "entity": "[[ent:sensor:ambient_temp]]",
+          "entity": "[[ent:sensor:ambient_temp_filtered_enhanced]]",
           "name": "[[t:outdoor_2]]",
           "icon": "mdi:thermometer"
         },

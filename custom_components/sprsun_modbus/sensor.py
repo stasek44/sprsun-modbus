@@ -236,7 +236,7 @@ class SPRSUNDerivedSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, str | bool | float]:
-        """Return static documentation, disclaimer, and cycle completion attributes."""
+        """Return static documentation, disclaimer, and cycle/24h runtime attributes."""
         if self._key == "compressor_last_run_duration":
             completed = extract_cache_value(
                 self.coordinator.data,
@@ -246,6 +246,30 @@ class SPRSUNDerivedSensor(CoordinatorEntity, SensorEntity):
                 return {
                     **self._static_extra_attributes,
                     "last_completed_minutes": completed,
+                }
+        elif self._key == "compressor_starts_24h":
+            runtime_24h = extract_cache_value(
+                self.coordinator.data,
+                "compressor_runtime_24h",
+            )
+            if runtime_24h is not None:
+                return {
+                    **self._static_extra_attributes,
+                    "runtime_24h_minutes": runtime_24h,
+                }
+        elif self._key == "defrost_time_24h":
+            defrost_24h = extract_cache_value(self.coordinator.data, "defrost_time_24h")
+            comp_24h = extract_cache_value(self.coordinator.data, "compressor_runtime_24h")
+            if (
+                isinstance(defrost_24h, (int, float))
+                and isinstance(comp_24h, (int, float))
+                and comp_24h > 0
+            ):
+                share = round(min(100.0, max(0.0, float(defrost_24h) / float(comp_24h) * 100.0)), 1)
+                return {
+                    **self._static_extra_attributes,
+                    "compressor_runtime_24h_minutes": comp_24h,
+                    "defrost_share_pct": share,
                 }
         return self._static_extra_attributes
 

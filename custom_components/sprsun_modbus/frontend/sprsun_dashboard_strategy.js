@@ -153,7 +153,7 @@ function sectionUsesHiddenEntity(section, hiddenSet) {
   );
 }
 
-function applyOptionalEntityNotices(views, context, translations) {
+function applyOptionalEntityNotices(views, context, translations, opts = {}) {
   const hasEntry = Boolean(context.entry_id);
   const derivedOff = hasEntry && context.enable_derived_sensors === false;
   const expertOff = hasEntry && context.enable_expert_writes === false;
@@ -164,7 +164,14 @@ function applyOptionalEntityNotices(views, context, translations) {
   ]);
 
   const filteredAmb = context.entities?.["sensor:ambient_temp_filtered"];
+  const filteredAmbEnh =
+    context.entities?.["sensor:ambient_temp_filtered_enhanced"];
   const rawAmb = context.entities?.["sensor:ambient_temp"];
+  const powerEntity =
+    typeof opts?.power_entity === "string" && opts.power_entity.trim()
+      ? opts.power_entity.trim()
+      : null;
+  const estPowerEntity = context.entities?.["sensor:estimated_power"];
 
   const derivedNotice = getTranslated(
     translations,
@@ -174,6 +181,7 @@ function applyOptionalEntityNotices(views, context, translations) {
     translations,
     "notice_expert_writes_disabled"
   );
+  const actualPowerLabel = getTranslated(translations, "actual_power_meter");
 
   return views.map((view, viewIdx) => {
     const nextView = { ...view };
@@ -181,7 +189,11 @@ function applyOptionalEntityNotices(views, context, translations) {
     if (Array.isArray(view.badges)) {
       nextView.badges = view.badges
         .map((badge) => {
-          if (derivedOff && filteredAmb && rawAmb && badge?.entity === filteredAmb) {
+          if (
+            derivedOff &&
+            rawAmb &&
+            (badge?.entity === filteredAmb || badge?.entity === filteredAmbEnh)
+          ) {
             return { ...badge, entity: rawAmb };
           }
           if (badge?.entity && hiddenSet.has(badge.entity)) {
@@ -201,7 +213,56 @@ function applyOptionalEntityNotices(views, context, translations) {
       .map((sec, secIdx) => {
         let cards = (sec.cards || [])
           .map((c) => filterCardNode(c, hiddenSet))
-          .filter(Boolean);
+          .filter(Boolean)
+          .map((c) => {
+            if (
+              powerEntity &&
+              viewIdx === 3 &&
+              c?.type === "history-graph" &&
+              Array.isArray(c.entities) &&
+              estPowerEntity &&
+              c.entities.some(
+                (item) =>
+                  (typeof item === "string" ? item : item?.entity) ===
+                  estPowerEntity
+              ) &&
+              !c.entities.some(
+                (item) =>
+                  (typeof item === "string" ? item : item?.entity) ===
+                  powerEntity
+              )
+            ) {
+              return {
+                ...c,
+                entities: [
+                  ...c.entities,
+                  { entity: powerEntity, name: actualPowerLabel },
+                ],
+              };
+            }
+            return c;
+          });
+
+        if (
+          powerEntity &&
+          viewIdx === 3 &&
+          secIdx === 0 &&
+          !cards.some((c) => c?.entity === powerEntity)
+        ) {
+          const insertIdx = Math.min(2, cards.length);
+          cards = [
+            ...cards.slice(0, insertIdx),
+            {
+              type: "tile",
+              entity: powerEntity,
+              name: actualPowerLabel,
+              icon: "mdi:meter-electric-outline",
+              color: "yellow",
+              grid_options: { columns: 6 },
+            },
+            ...cards.slice(insertIdx),
+          ];
+        }
 
         if (derivedOff && secIdx === 0 && (viewIdx === 0 || viewIdx === 1 || viewIdx === 2)) {
           const insertAt = Math.min(2, cards.length);
@@ -323,7 +384,8 @@ class SprsunDashboardStrategy extends HTMLElement {
     const views = applyOptionalEntityNotices(
       rendered.views || [],
       context,
-      translations
+      translations,
+      opts
     );
     return {
       title:
@@ -379,8 +441,31 @@ class SprsunControlSectionStrategy extends HTMLElement {
       };
     }
 
+    const filteredAmb = context.entities?.["sensor:ambient_temp_filtered"];
+    const filteredAmbEnh =
+      context.entities?.["sensor:ambient_temp_filtered_enhanced"];
+    const rawAmb = context.entities?.["sensor:ambient_temp"];
+
     const hiddenSet = new Set(context.derived_entity_ids || []);
     const filteredCard = filterCardNode(renderedCard, hiddenSet);
+    if (filteredCard && Array.isArray(filteredCard.cards) && rawAmb) {
+      for (const child of filteredCard.cards) {
+        if (child?.type === "glance" && Array.isArray(child.entities)) {
+          const hasRaw = child.entities.some(
+            (e) => (typeof e === "string" ? e : e?.entity) === rawAmb
+          );
+          if (!hasRaw) {
+            child.entities.splice(Math.min(3, child.entities.length), 0, {
+              entity: rawAmb,
+              name: getTranslated(translations, "outdoor_2"),
+              icon: "mdi:thermometer",
+            });
+          }
+        }
+      }
+    }
+    const _unusedAmb = filteredAmb || filteredAmbEnh;
+    void _unusedAmb;
     const cards = filteredCard ? [filteredCard] : [];
     cards.push(
       makeNoticeCard(
