@@ -19,7 +19,7 @@
         },
         {
           "type": "entity",
-          "entity": "[[ent:sensor:ambient_temp_filtered]]",
+          "entity": "[[ent:sensor:ambient_temp_filtered_enhanced]]",
           "name": "[[t:outdoor]]"
         },
         {
@@ -250,6 +250,26 @@
             },
             {
               "type": "tile",
+              "entity": "[[ent:sensor:water_delta_t]]",
+              "name": "[[t:water_delta_t_2]]",
+              "icon": "mdi:delta",
+              "color": "amber",
+              "grid_options": {
+                "columns": 6
+              }
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:sensor:ambient_temp_filtered_enhanced]]",
+              "name": "[[t:outdoor_temp_filtered]]",
+              "icon": "mdi:weather-partly-cloudy",
+              "color": "light-blue",
+              "grid_options": {
+                "columns": 6
+              }
+            },
+            {
+              "type": "tile",
               "entity": "[[ent:sensor:ambient_temp]]",
               "name": "[[t:outdoor_raw_sensor]]",
               "icon": "mdi:thermometer",
@@ -297,8 +317,12 @@
                   "name": "[[t:hot_water_tank]]"
                 },
                 {
+                  "entity": "[[ent:sensor:ambient_temp_filtered_enhanced]]",
+                  "name": "[[t:outdoor_filtered_c]]"
+                },
+                {
                   "entity": "[[ent:sensor:ambient_temp]]",
-                  "name": "[[t:outdoor]]"
+                  "name": "[[t:outdoor_raw_sensor]]"
                 }
               ]
             }
@@ -413,7 +437,7 @@
             },
             {
               "type": "tile",
-              "entity": "[[ent:sensor:ambient_temp_filtered]]",
+              "entity": "[[ent:sensor:ambient_temp_filtered_enhanced]]",
               "name": "[[t:outdoor_temp_filtered]]",
               "icon": "mdi:weather-partly-cloudy",
               "grid_options": {
@@ -422,7 +446,7 @@
             },
             {
               "type": "tile",
-              "entity": "[[ent:sensor:eco_active_setpoint]]",
+              "entity": "[[ent:sensor:eco_heating_setpoint]]",
               "name": "[[t:eco_curve_target]]",
               "icon": "mdi:target",
               "color": "green",
@@ -859,6 +883,10 @@
               },
               "entities": [
                 {
+                  "entity": "[[ent:sensor:inlet_temp]]",
+                  "name": "[[t:return_water]]"
+                },
+                {
                   "entity": "[[ent:sensor:outlet_temp]]",
                   "name": "[[t:supply_water]]"
                 },
@@ -867,7 +895,7 @@
                   "name": "[[t:heating_setpoint_p01]]"
                 },
                 {
-                  "entity": "[[ent:sensor:eco_active_setpoint]]",
+                  "entity": "[[ent:sensor:eco_heating_setpoint]]",
                   "name": "[[t:eco_curve_target]]"
                 },
                 {
@@ -1568,7 +1596,7 @@
                   "name": "[[t:frost_load_outdoor_coil_c]]"
                 },
                 {
-                  "entity": "[[ent:sensor:ambient_temp_filtered]]",
+                  "entity": "[[ent:sensor:ambient_temp_filtered_enhanced]]",
                   "name": "[[t:outdoor_filtered_c]]"
                 },
                 {
@@ -1604,7 +1632,7 @@
               "title": "[[t:view_optimization_title_4]]",
               "hours_to_show": 24,
               "grid_options": {
-                "columns": "full"
+                "columns": 12
               },
               "entities": [
                 {
@@ -1618,6 +1646,32 @@
                 {
                   "entity": "[[ent:sensor:defrost_last_interval]]",
                   "name": "[[t:defrost_interval_min]]"
+                }
+              ]
+            },
+            {
+              "type": "history-graph",
+              "title": "[[t:view_optimization_title_5]]",
+              "hours_to_show": 24,
+              "grid_options": {
+                "columns": "full"
+              },
+              "entities": [
+                {
+                  "entity": "[[ent:sensor:compressor_frequency]]",
+                  "name": "[[t:compressor_hz]]"
+                },
+                {
+                  "entity": "[[ent:sensor:coil_ambient_delta]]",
+                  "name": "[[t:frost_load_outdoor_coil_c]]"
+                },
+                {
+                  "entity": "[[ent:sensor:estimated_power]]",
+                  "name": "[[t:estimated_power_w]]"
+                },
+                {
+                  "entity": "[[ent:binary_sensor:defrost_active]]",
+                  "name": "[[t:defrost_active_2]]"
                 }
               ]
             }
@@ -1881,6 +1935,14 @@
             },
             {
               "type": "tile",
+              "entity": "[[ent:number:r08_heat_freq_4]]",
+              "name": "[[t:r08_normal_hz_10_5_c]]",
+              "grid_options": {
+                "columns": 6
+              }
+            },
+            {
+              "type": "tile",
               "entity": "[[ent:number:r42_eco_heat_freq_0]]",
               "name": "[[t:r42_eco_hz_t_14_c]]",
               "grid_options": {
@@ -1907,6 +1969,14 @@
               "type": "tile",
               "entity": "[[ent:number:r45_eco_heat_freq_3]]",
               "name": "[[t:r45_eco_hz_5_4_c]]",
+              "grid_options": {
+                "columns": 6
+              }
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:number:r46_eco_heat_freq_4]]",
+              "name": "[[t:r46_eco_hz_10_5_c]]",
               "grid_options": {
                 "columns": 6
               }

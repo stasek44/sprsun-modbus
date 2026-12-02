@@ -452,12 +452,20 @@ class SPRSUNDataUpdateCoordinator(DataUpdateCoordinator):
             return
         derived_specs = self.controller.get_derived_sensors() if hasattr(self.controller, "get_derived_sensors") else ()
         derived_values = compute_fn(target_data, now) or {}
+        spec_keys = {spec.key for spec in derived_specs}
         for spec in derived_specs:
             val = derived_values.get(spec.key)
             if val is not None:
                 target_data[spec.key] = {"value": val, "updated_at": now}
             else:
                 target_data.pop(spec.key, None)
+        for key, val in derived_values.items():
+            if key in spec_keys:
+                continue
+            if val is not None:
+                target_data[key] = {"value": val, "updated_at": now}
+            else:
+                target_data.pop(key, None)
 
     def _notify_updated_data(self) -> None:
         """Recompute derived data after a write and notify listeners."""

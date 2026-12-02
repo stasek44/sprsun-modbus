@@ -33,7 +33,7 @@ class TestChicoDerivedSensors(unittest.TestCase):
         """Ensure derived sensor keys never collide with physical CHICO keys."""
         controller = ChicoController()
         derived_keys = [s.key for s in controller.get_derived_sensors()]
-        self.assertEqual(len(derived_keys), 18)
+        self.assertEqual(len(derived_keys), 19)
         self.assertEqual(len(derived_keys), len(set(derived_keys)))
 
         hardware_keys = (
@@ -440,9 +440,29 @@ class TestChicoDerivedSensors(unittest.TestCase):
         self.assertEqual(res["discharge_superheat"], 34.2)
         self.assertEqual(res["coil_ambient_delta"], 5.0)
         self.assertEqual(res["eco_active_setpoint"], 41.2)
-        self.assertEqual(res["eco_setpoint_delta"], -9.2)
+        self.assertEqual(res["eco_heating_setpoint"], 41.2)
+        self.assertEqual(res["eco_setpoint_delta"], -11.3)
         self.assertGreater(res["estimated_power"], 900.0)
         self.assertLess(res["estimated_power"], 1100.0)
+
+        # During DHW charging, eco_active_setpoint switches to DHW curve while eco_heating_setpoint stays on CO
+        dhw_data = {
+            **data,
+            "working_status_register": 1 << 0,  # hot water demand
+            "output_symbol_2": 1 << 6,  # 3-way valve ON (DHW)
+            "econ_water_ambi_1": 0,
+            "econ_water_ambi_2": 10,
+            "econ_water_ambi_3": 20,
+            "econ_water_ambi_4": 30,
+            "econ_water_temp_1": 50.0,
+            "econ_water_temp_2": 50.0,
+            "econ_water_temp_3": 48.0,
+            "econ_water_temp_4": 45.0,
+        }
+        res_dhw = controller.compute_derived_data(dhw_data, now=1060.0)
+        self.assertEqual(res_dhw["eco_active_setpoint"], 50.0)
+        self.assertEqual(res_dhw["eco_heating_setpoint"], 41.2)
+        self.assertEqual(res_dhw["eco_setpoint_delta"], -11.3)
 
         # Idle with and without chassis heater
         self.assertEqual(
@@ -525,9 +545,105 @@ class TestChicoDerivedSensors(unittest.TestCase):
         self.assertEqual(updated["water_delta_t"]["value"], 3.5)
         self.assertEqual(updated["operating_state"]["value"], "heating")
         self.assertEqual(updated["ambient_temp_filtered"]["value"], 2.0)
+        self.assertEqual(updated["ambient_temp_filtered_enhanced"]["value"], 2.0)
         self.assertIn("estimated_power", updated)
         self.assertEqual(updated["compressor_starts_24h"]["value"], 1)
         self.assertEqual(updated["defrost_count_24h"]["value"], 0)
+
+    def test_coordinator_propagates_last_completed_minutes_and_runtime_attributes(self):
+        """Verify _sync_update propagates auxiliary keys so sensor attributes reflect completed cycles."""
+        hass = MagicMock()
+        coord = SPRSUNDataUpdateCoordinator(hass, "127.0.0.1", 502, 1, 10, "chico")
+        config_entry = MagicMock()
+        config_entry.entry_id = "entry_attr_test"
+        config_entry.data = {CONF_NAME: "SPRSUN Heat Pump"}
+        by_key = {spec.key: spec for spec in CHICO_DERIVED_SENSORS}
+
+        poll_snapshots = [
+            {
+                "inlet_temp": 30.0,
+                "outlet_temp": 34.0,
+                "ambient_temp": 0.0,
+                "working_status_register": 1 << 1,
+                "output_symbol_1": 1,  # compressor ON
+                "output_symbol_2": 0,
+                "_control_0032": 1,
+                "unit_mode": 1,
+            },
+            {
+                "inlet_temp": 31.0,
+                "outlet_temp": 31.5,
+                "ambient_temp": 0.0,
+                "working_status_register": 0,
+                "output_symbol_1": 0,  # compressor OFF after 20 min
+                "output_symbol_2": 0,
+                "_control_0032": 1,
+                "unit_mode": 1,
+            },
+            {
+                "inlet_temp": 29.0,
+                "outlet_temp": 33.0,
+                "ambient_temp": 0.0,
+                "working_status_register": 1 << 1,
+                "output_symbol_1": 1,  # compressor ON again (new cycle)
+                "output_symbol_2": 0,
+                "_control_0032": 1,
+                "unit_mode": 1,
+            },
+        ]
+
+        with (
+            patch.object(coord, "_ensure_connection", return_value=True),
+            patch.object(coord.controller, "read_all_registers", side_effect=poll_snapshots),
+            patch(
+                "custom_components.sprsun_modbus.time.time",
+                side_effect=[1000.0, 2200.0, 2800.0],
+            ),
+        ):
+            coord.data = coord._sync_update()
+            coord.data = coord._sync_update()
+            coord.data = coord._sync_update()
+
+        coord.last_update_success = True
+        cycle_ent = SPRSUNDerivedSensor(
+            coord, config_entry, by_key["compressor_last_run_duration"]
+        )
+        self.assertEqual(cycle_ent.native_value, 0.0)
+        self.assertEqual(cycle_ent.extra_state_attributes["last_completed_minutes"], 20.0)
+
+        starts_ent = SPRSUNDerivedSensor(coord, config_entry, by_key["compressor_starts_24h"])
+        self.assertEqual(starts_ent.native_value, 2)
+        self.assertEqual(starts_ent.extra_state_attributes["runtime_24h_minutes"], 20.0)
+
+    def test_cycle_duration_restore_and_legacy_seeding(self):
+        """Verify active/completed cycle durations survive restarts and seed from legacy 24h state."""
+        tracker = ChicoDerivedTracker()
+        t0 = 200_000.0
+        tracker.compute({"working_status_register": 1 << 1, "output_symbol_1": 1}, now=t0)
+        tracker.compute({"working_status_register": 0, "output_symbol_1": 0}, now=t0 + 1800.0)
+        tracker.compute({"working_status_register": 1 << 1, "output_symbol_1": 1}, now=t0 + 2400.0)
+        snap = tracker.export_state(now=t0 + 3000.0)
+
+        restored = ChicoDerivedTracker()
+        restored.restore_state(snap, now=t0 + 3060.0)
+        res = restored.compute({"working_status_register": 1 << 1, "output_symbol_1": 1}, now=t0 + 3060.0)
+        self.assertEqual(res["compressor_last_completed_duration"], 30.0)
+        self.assertEqual(res["compressor_last_run_duration"], 11.0)
+
+        # Legacy snapshot containing only 24h intervals should still seed completed & active cycle
+        legacy_snap = {
+            "defrost_24h": snap["defrost_24h"],
+            "compressor_24h": snap["compressor_24h"],
+            "heaters_24h": snap["heaters_24h"],
+        }
+        legacy_restored = ChicoDerivedTracker()
+        legacy_restored.restore_state(legacy_snap, now=t0 + 3060.0)
+        res_legacy = legacy_restored.compute(
+            {"working_status_register": 1 << 1, "output_symbol_1": 1},
+            now=t0 + 3060.0,
+        )
+        self.assertEqual(res_legacy["compressor_last_completed_duration"], 30.0)
+        self.assertEqual(res_legacy["compressor_last_run_duration"], 11.0)
 
     def test_rolling_24h_counters_pruning_and_persistence(self):
         """Verify 24h rolling counters track intervals, prune >24h history, and restore safely."""

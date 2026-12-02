@@ -72,6 +72,15 @@ def _get_bit(data: Mapping[str, Any] | None, key: str, bit: int) -> bool | None:
     return bool(raw & (1 << bit))
 
 
+def _get_filtered_ambient(data: Mapping[str, Any] | None) -> float | None:
+    """Return best available outdoor temp (enhanced filtered -> filtered -> raw)."""
+    for key in ("ambient_temp_filtered_enhanced", "ambient_temp_filtered", "ambient_temp"):
+        val = _get_float(data, key)
+        if val is not None:
+            return val
+    return None
+
+
 def _compute_diff(data: Mapping[str, Any] | None, minuend_key: str, subtrahend_key: str) -> float | None:
     """Return rounded difference (minuend - subtrahend) when both inputs are present."""
     val_a = _get_float(data, minuend_key)
@@ -85,9 +94,7 @@ def compute_coil_ambient_delta(data: Mapping[str, Any] | None) -> float | None:
     """Return non-negative outdoor-to-coil frost delta (ambient - coil), 0.0 during defrost."""
     if _get_bit(data, "working_status_register", 7):
         return 0.0
-    amb = _get_float(data, "ambient_temp_filtered")
-    if amb is None:
-        amb = _get_float(data, "ambient_temp")
+    amb = _get_filtered_ambient(data)
     coil = _get_float(data, "coil_temp")
     if amb is None or coil is None:
         return None
@@ -158,15 +165,12 @@ def _resolve_active_curve(data: Mapping[str, Any] | None) -> str:
     return "heating"
 
 
-def compute_eco_curve_setpoint(data: Mapping[str, Any] | None) -> float | None:
-    """Compute piecewise-linear ECO curve setpoint (E01-E24) for active mode & outdoor temp."""
-    amb = _get_float(data, "ambient_temp_filtered")
-    if amb is None:
-        amb = _get_float(data, "ambient_temp")
+def _interpolate_eco_curve(data: Mapping[str, Any] | None, curve_name: str) -> float | None:
+    """Compute piecewise-linear ECO curve setpoint for the given curve ('heating'/'cooling'/'hot_water')."""
+    amb = _get_filtered_ambient(data)
     if amb is None:
         return None
 
-    curve_name = _resolve_active_curve(data)
     ambi_keys, temp_keys = _ECO_CURVE_KEYS[curve_name]
 
     points: list[tuple[float, float]] = []
@@ -198,15 +202,31 @@ def compute_eco_curve_setpoint(data: Mapping[str, Any] | None) -> float | None:
     return round(deduped[-1][1], 1)
 
 
+def compute_eco_curve_setpoint(data: Mapping[str, Any] | None) -> float | None:
+    """Compute piecewise-linear ECO curve setpoint (E01-E24) for active mode & outdoor temp."""
+    return _interpolate_eco_curve(data, _resolve_active_curve(data))
+
+
+def compute_eco_heating_setpoint(data: Mapping[str, Any] | None) -> float | None:
+    """Compute space heating ECO curve setpoint (E01-E04 / E13-E16) regardless of DHW charging."""
+    return _interpolate_eco_curve(data, "heating")
+
+
 def compute_eco_setpoint_delta(data: Mapping[str, Any] | None) -> float | None:
-    """Return outlet water offset relative to the active ECO curve setpoint."""
-    outlet = _get_float(data, "outlet_temp")
-    eco = _get_float(data, "eco_active_setpoint")
-    if eco is None:
-        eco = compute_eco_curve_setpoint(data)
-    if outlet is None or eco is None:
+    """Return return-water (inlet) offset relative to space heating/cooling ECO curve setpoint."""
+    inlet = _get_float(data, "inlet_temp")
+    if inlet is None:
         return None
-    return round(outlet - eco, 2)
+    active_curve = _resolve_active_curve(data)
+    if active_curve == "cooling":
+        eco = _interpolate_eco_curve(data, "cooling")
+    else:
+        eco = _get_float(data, "eco_heating_setpoint")
+        if eco is None:
+            eco = compute_eco_heating_setpoint(data)
+    if eco is None:
+        return None
+    return round(inlet - eco, 2)
 
 
 def compute_estimated_power(data: Mapping[str, Any] | None) -> float | None:
@@ -222,9 +242,7 @@ def compute_estimated_power(data: Mapping[str, Any] | None) -> float | None:
         return round(90.0 + chassis_w, 1)
 
     tcond = _get_float(data, "cond_temp")
-    tamb = _get_float(data, "ambient_temp_filtered")
-    if tamb is None:
-        tamb = _get_float(data, "ambient_temp")
+    tamb = _get_filtered_ambient(data)
     if tcond is None or tamb is None:
         return None
 
@@ -263,6 +281,47 @@ class _ActiveDurationTracker:
             self._active_since = None
         return self._last_duration_min
 
+    def export_state(self, now: float) -> dict[str, Any]:
+        """Serialize cycle duration state for persistent storage."""
+        return {
+            "active_since": self._active_since,
+            "last_duration_min": self._last_duration_min,
+            "last_completed_duration_min": self._last_completed_duration_min,
+            "last_seen": now,
+        }
+
+    def restore_state(self, state: Mapping[str, Any], now: float) -> None:
+        """Restore persisted cycle duration state across HA restarts."""
+        try:
+            self._last_duration_min = max(0.0, float(state.get("last_duration_min", 0.0)))
+        except (TypeError, ValueError):
+            self._last_duration_min = 0.0
+
+        raw_completed = state.get("last_completed_duration_min")
+        self._last_completed_duration_min = None
+        if raw_completed is not None:
+            try:
+                self._last_completed_duration_min = max(0.0, float(raw_completed))
+            except (TypeError, ValueError):
+                self._last_completed_duration_min = None
+
+        raw_active = state.get("active_since")
+        self._active_since = None
+        if raw_active is not None:
+            try:
+                active_since = float(raw_active)
+                last_seen = float(state.get("last_seen", now))
+            except (TypeError, ValueError):
+                return
+            if active_since <= now:
+                if (now - last_seen) <= RESTART_RESUME_GRACE_SECONDS:
+                    self._active_since = active_since
+                else:
+                    closed_end = min(max(active_since, last_seen), now)
+                    completed = round(max(0.0, (closed_end - active_since) / 60.0), 1)
+                    self._last_duration_min = completed
+                    self._last_completed_duration_min = completed
+
 
 class _DefrostIntervalTracker:
     """Track elapsed time (minutes) since last defrost ended and hold completed interval."""
@@ -292,6 +351,32 @@ class _DefrostIntervalTracker:
         if self._last_end_ts is not None:
             return round(max(0.0, (now - self._last_end_ts) / 60.0), 1)
         return 0.0
+
+    def export_state(self, now: float) -> dict[str, Any]:
+        """Serialize defrost interval state for persistent storage."""
+        return {
+            "last_end_ts": self._last_end_ts,
+            "was_active": self._was_active,
+            "held_interval_min": self._held_interval_min,
+            "last_seen": now,
+        }
+
+    def restore_state(self, state: Mapping[str, Any], now: float) -> None:
+        """Restore defrost interval state across HA restarts."""
+        raw_end = state.get("last_end_ts")
+        self._last_end_ts = None
+        if raw_end is not None:
+            try:
+                end_ts = float(raw_end)
+                if end_ts <= now:
+                    self._last_end_ts = end_ts
+            except (TypeError, ValueError):
+                self._last_end_ts = None
+        self._was_active = bool(state.get("was_active", False))
+        try:
+            self._held_interval_min = max(0.0, float(state.get("held_interval_min", 0.0)))
+        except (TypeError, ValueError):
+            self._held_interval_min = 0.0
 
 
 class _RollingWindowTracker:
@@ -579,6 +664,7 @@ class ChicoDerivedTracker:
         comp_stats = self._compressor_24h.update(comp_bit, ts)
         if comp_stats is not None:
             results["compressor_starts_24h"] = comp_stats[0]
+            results["compressor_runtime_24h"] = comp_stats[1]
 
         heater_stats = self._heaters_24h.update(heaters_on, ts)
         if heater_stats is not None:
@@ -596,20 +682,24 @@ class ChicoDerivedTracker:
             val = spec.value_fn(merged)
             if val is not None:
                 results[spec.key] = val
+                merged[spec.key] = val
 
         return results
 
     def export_state(self, now: float | None = None) -> dict[str, Any]:
-        """Export rolling 24h counter intervals for persistent storage."""
+        """Export rolling 24h counter intervals and cycle duration trackers for persistent storage."""
         ts = time.time() if now is None else float(now)
         return {
             "defrost_24h": self._defrost_24h.export_state(ts),
             "compressor_24h": self._compressor_24h.export_state(ts),
             "heaters_24h": self._heaters_24h.export_state(ts),
+            "compressor_duration": self._compressor_duration.export_state(ts),
+            "defrost_duration": self._defrost_duration.export_state(ts),
+            "defrost_interval": self._defrost_interval.export_state(ts),
         }
 
     def restore_state(self, state: Mapping[str, Any], now: float | None = None) -> None:
-        """Restore persisted rolling 24h counter intervals."""
+        """Restore persisted rolling 24h counter intervals and cycle duration trackers."""
         if not isinstance(state, Mapping):
             return
         ts = time.time() if now is None else float(now)
@@ -619,6 +709,34 @@ class ChicoDerivedTracker:
             self._compressor_24h.restore_state(state["compressor_24h"], ts)
         if isinstance(state.get("heaters_24h"), Mapping):
             self._heaters_24h.restore_state(state["heaters_24h"], ts)
+
+        if isinstance(state.get("compressor_duration"), Mapping):
+            self._compressor_duration.restore_state(state["compressor_duration"], ts)
+        elif self._compressor_24h._intervals or self._compressor_24h._active_start is not None:
+            if self._compressor_24h._intervals:
+                last_s, last_e = self._compressor_24h._intervals[-1]
+                completed = round(max(0.0, (last_e - last_s) / 60.0), 1)
+                self._compressor_duration._last_completed_duration_min = completed
+                self._compressor_duration._last_duration_min = completed
+            if self._compressor_24h._active_start is not None:
+                self._compressor_duration._active_since = self._compressor_24h._active_start
+
+        if isinstance(state.get("defrost_duration"), Mapping):
+            self._defrost_duration.restore_state(state["defrost_duration"], ts)
+        elif self._defrost_24h._intervals or self._defrost_24h._active_start is not None:
+            if self._defrost_24h._intervals:
+                last_s, last_e = self._defrost_24h._intervals[-1]
+                self._defrost_duration._last_duration_min = round(
+                    max(0.0, (last_e - last_s) / 60.0), 1
+                )
+            if self._defrost_24h._active_start is not None:
+                self._defrost_duration._active_since = self._defrost_24h._active_start
+
+        if isinstance(state.get("defrost_interval"), Mapping):
+            self._defrost_interval.restore_state(state["defrost_interval"], ts)
+        elif self._defrost_24h._intervals:
+            self._defrost_interval._last_end_ts = self._defrost_24h._intervals[-1][1]
+            self._defrost_interval._was_active = self._defrost_24h._active_start is not None
 
 
 CHICO_DERIVED_SENSORS: tuple[DerivedSensorSpec, ...] = (
@@ -691,9 +809,25 @@ CHICO_DERIVED_SENSORS: tuple[DerivedSensorSpec, ...] = (
         suggested_display_precision=1,
         description=(
             "Target water temperature calculated from CHICO Economic Mode curves (E01-E24) "
-            "using the filtered ambient temperature and active mode."
+            "using the enhanced filtered ambient temperature and active mode (switches to DHW curve during hot water)."
         ),
-        formula="linear_interp(E01..E12, E13..E24, ambient_temp_filtered)",
+        formula="linear_interp(E01..E12, E13..E24, ambient_temp_filtered_enhanced)",
+    ),
+    DerivedSensorSpec(
+        key="eco_heating_setpoint",
+        name="ECO Curve Heating Target",
+        value_fn=compute_eco_heating_setpoint,
+        unit="°C",
+        device_class="temperature",
+        state_class="measurement",
+        diagnostic=False,
+        enabled_default=True,
+        suggested_display_precision=1,
+        description=(
+            "Space heating target water temperature calculated from CHICO Economic Mode curve "
+            "(E01-E04 / E13-E16) using the enhanced filtered ambient temperature, independent of DHW charging."
+        ),
+        formula="linear_interp(E01..E04, E13..E16, ambient_temp_filtered_enhanced)",
     ),
     DerivedSensorSpec(
         key="eco_setpoint_delta",
@@ -706,10 +840,11 @@ CHICO_DERIVED_SENSORS: tuple[DerivedSensorSpec, ...] = (
         enabled_default=True,
         suggested_display_precision=1,
         description=(
-            "Difference between outlet water temperature and the active ECO weather curve "
-            "setpoint. Positive values indicate supply water is warmer than the curve."
+            "Difference between return water temperature (inlet) and the space ECO weather curve "
+            "setpoint (heating curve E01-E04/E13-E16, or cooling curve when cooling). "
+            "CHICO regulates Economic mode against return water."
         ),
-        formula="outlet_temp - eco_active_setpoint",
+        formula="inlet_temp - (eco_cooling_setpoint if cooling else eco_heating_setpoint)",
     ),
     DerivedSensorSpec(
         key="compressor_last_run_duration",
@@ -826,7 +961,7 @@ CHICO_DERIVED_SENSORS: tuple[DerivedSensorSpec, ...] = (
             "(0.0 °C during defrost or when coil >= ambient). Rising values indicate frost accumulation "
             "approaching defrost thresholds (H07/H10/H13)."
         ),
-        formula="0.0 if defrost else max(0.0, ambient_temp_filtered - coil_temp)",
+        formula="0.0 if defrost else max(0.0, ambient_temp_filtered_enhanced - coil_temp)",
     ),
     DerivedSensorSpec(
         key="water_delta_t",
@@ -900,7 +1035,7 @@ CHICO_DERIVED_SENSORS: tuple[DerivedSensorSpec, ...] = (
         ),
         formula=(
             "idle: 90 + 43*chassis_heater; run: 256.85 - 5.51*Hz + "
-            "26.11*Hz*max(cond_temp - ambient_temp_filtered, 0)/30 + 43*chassis_heater"
+            "26.11*Hz*max(cond_temp - ambient_temp_filtered_enhanced, 0)/30 + 43*chassis_heater"
         ),
         disclaimer=(
             "EXPERIMENTAL APPROXIMATION ONLY: Calibrated empirically on a single 3-phase unit "
