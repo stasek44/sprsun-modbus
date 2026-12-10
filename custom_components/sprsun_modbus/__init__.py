@@ -108,9 +108,10 @@ def _sync_entity_registry(
         | {("select", f"{prefix}{s.key}") for s in controller.get_expert_selects()}
         | {("switch", f"{prefix}{s.key}") for s in controller.get_expert_switches()}
     )
-    derived_ids: set[tuple[str, str]] = {
-        ("sensor", f"{prefix}{s.key}") for s in controller.get_derived_sensors()
-    }
+    derived_ids: set[tuple[str, str]] = (
+        {("sensor", f"{prefix}{s.key}") for s in controller.get_derived_sensors()}
+        | {("binary_sensor", f"{prefix}{s.key}") for s in controller.get_derived_binary_sensors()}
+    )
 
     disabler_enum = getattr(er, "RegistryEntryDisabler", None)
     integration_disabler = getattr(disabler_enum, "INTEGRATION", "integration")

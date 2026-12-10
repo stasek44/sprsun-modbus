@@ -62,6 +62,17 @@
 
 ---
 
+## Opt-In Derived Sensors & Inferred Defrost (`enable_derived_sensors=True`)
+
+CAREL controllers do not expose a dedicated hardware defrost coil/DI register in the verified OEM register map. When **Enable Derived / Calculated Sensors** is turned on, `CarelController` exposes `15` derived sensors plus `1` derived `binary_sensor` (`defrost_active`):
+
+- **Inferred Defrost (`defrost_active`):** Active when `DI 7` (`four_way_valve`) is `ON`, the compressor is running (`DI 179` or `Holding 205 > 0`), and the unit is operating in Heating/DHW (`Holding 215` in `{1, 2}` or `Holding 0` in `{1, 2, 4}`).
+- **Operating State & Filtered Outdoor Temp:** `operating_state`, `ambient_temp_filtered`, `ambient_temp_filtered_enhanced`, `coil_ambient_delta`, and `water_delta_t`.
+- **Defrost & Cycle Counters (persisted across HA restarts):** `defrost_last_duration`, `defrost_last_interval`, `defrost_count_24h`, `defrost_time_24h`, `compressor_last_run_duration`, `compressor_starts_24h`, and `heaters_time_24h` (via `DI 12`).
+- **ECO Weather Curve Targets:** `eco_heating_setpoint`, `eco_cooling_setpoint`, and `eco_hotwater_setpoint`.
+
+---
+
 ## Opt-In Expert Parameters & Safety Locks
 
 When **Enable Expert Settings** (`enable_expert_writes=True`) is turned on in integration options, the following CAREL engineering registers are exposed as `NumberMode.BOX` / `EntityCategory.CONFIG`:

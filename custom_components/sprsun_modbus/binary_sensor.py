@@ -11,7 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, is_expert_writes_enabled
+from .const import DOMAIN, is_derived_sensors_enabled, is_expert_writes_enabled
 from .controllers import (
     BinarySensorSpec,
     build_device_info,
@@ -30,9 +30,12 @@ async def async_setup_entry(
     coordinator = resolve_coordinator(hass, config_entry, DOMAIN)
     controller = resolve_controller(coordinator)
 
+    fallback_entry = getattr(coordinator, "config_entry", None)
     specs = controller.get_binary_sensors()
-    if is_expert_writes_enabled(config_entry, getattr(coordinator, "config_entry", None)):
+    if is_expert_writes_enabled(config_entry, fallback_entry):
         specs = specs + controller.get_expert_binary_sensors()
+    if is_derived_sensors_enabled(config_entry, fallback_entry):
+        specs = specs + controller.get_derived_binary_sensors()
 
     entities = [
         SPRSUNBinarySensor(
@@ -66,7 +69,11 @@ class SPRSUNBinarySensor(CoordinatorEntity, BinarySensorEntity):
 
         controller = resolve_controller(coordinator)
         if spec is None:
-            all_specs = controller.get_binary_sensors() + controller.get_expert_binary_sensors()
+            all_specs = (
+                controller.get_binary_sensors()
+                + controller.get_expert_binary_sensors()
+                + controller.get_derived_binary_sensors()
+            )
             spec = next(
                 (item for item in all_specs if item.key == key),
                 None,

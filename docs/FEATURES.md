@@ -42,9 +42,13 @@ Enable in **Configure** to expose virtual calculated sensors (each includes `des
 - **Heat Exchanger & Refrigerant Diagnostics:** `water_delta_t` (`outlet - inlet`), `condenser_approach_temp` (`cond - outlet`), `suction_superheat` (`suction - evap`), and `discharge_superheat` (`exhaust - cond`).
 - **Estimated Electrical Power (`estimated_power`, Experimental):** Empirical 2-state approximation from compressor frequency, condensation-to-ambient lift, and chassis heater state (`experimental: true`; not a substitute for a dedicated power meter).
 
-#### CAREL (`4` derived sensors)
+#### CAREL (`15` derived sensors + `1` derived binary sensor)
+- **Defrost Active (`defrost_active`, derived `binary_sensor`):** Inferred active reverse-cycle defrost when `4-Way Valve` (`DI 7`) is energized while the compressor is running in Heating/DHW (`unit_run_mode` ∈ `{1, 2}` or heating/DHW `unit_mode` ∈ `{1, 2, 4}`).
+- **Filtered Ambient Temperature (`ambient_temp_filtered` & `ambient_temp_filtered_enhanced`):** Holds pre-defrost and idle/standby outdoor readings while the outdoor fan (`DI 180` / `fan_output`) is off, then cools down over 7 minutes of fan runtime.
+- **Operating State (`operating_state`):** Human-readable summary (`off`, `idle`, `heating`, `cooling`, `hot_water`, `defrost`, `alarm`).
+- **Cycle Durations, 24h Rolling Counters & Defrost Tracking (`compressor_last_run_duration`, `defrost_last_duration`, `defrost_last_interval`, `coil_ambient_delta`, `defrost_count_24h`, `defrost_time_24h`, `compressor_starts_24h`, `heaters_time_24h`):** Live and completed cycle durations, defrost interval, frost buildup (`max(0, ambient_temp_filtered_enhanced - coil_temp)` clamped to `0.0 °C` during defrost), and rolling 24h counters persisted across Home Assistant restarts.
 - **Water Delta T (`water_delta_t`):** `outlet_temp - inlet_temp`.
-- **ECO Curve Targets (`eco_heating_setpoint`, `eco_cooling_setpoint`, `eco_hotwater_setpoint`):** Piecewise linear interpolation of the 4-point CAREL ECO weather curves (`X1–X4`, `Y1–Y4`) at current `ambient_temp`.
+- **ECO Curve Targets (`eco_heating_setpoint`, `eco_cooling_setpoint`, `eco_hotwater_setpoint`):** Piecewise linear interpolation of the 4-point CAREL ECO weather curves (`X1–X4`, `Y1–Y4`) using `ambient_temp_filtered_enhanced`.
 
 ### Opt-In Expert Settings (`enable_expert_writes`, default `False`)
 

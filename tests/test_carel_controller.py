@@ -13,8 +13,19 @@ from homeassistant.components.climate import HVACAction, HVACMode  # noqa: E402
 from homeassistant.const import CONF_NAME  # noqa: E402
 from homeassistant.exceptions import HomeAssistantError  # noqa: E402
 
-from custom_components.sprsun_modbus import SPRSUNDataUpdateCoordinator  # noqa: E402
+from custom_components.sprsun_modbus import (  # noqa: E402
+    SPRSUNDataUpdateCoordinator,
+    _sync_entity_registry,
+)
+from custom_components.sprsun_modbus.binary_sensor import (  # noqa: E402
+    SPRSUNBinarySensor,
+    async_setup_entry as async_setup_binary_sensors,
+)
 from custom_components.sprsun_modbus.climate import _round_to_step as climate_round  # noqa: E402
+from custom_components.sprsun_modbus.const import (  # noqa: E402
+    CONF_ENABLE_DERIVED_SENSORS,
+    DOMAIN,
+)
 from custom_components.sprsun_modbus.controllers import (  # noqa: E402
     CarelController,
     RegisterSpace,
@@ -218,13 +229,199 @@ class TestCarelDetectionAndPolling(unittest.TestCase):
         self.assertEqual(derived["water_delta_t"], 4.6)
         # Ambient 0.0 is halfway between -5.0 (40.0°C) and 5.0 (34.0°C) -> 37.0°C
         self.assertEqual(derived["eco_heating_setpoint"], 37.0)
-        self.assertIsNone(derived["eco_cooling_setpoint"])
+        self.assertIsNone(derived.get("eco_cooling_setpoint"))
         # Clamping below X1
         data["ambient_temp"] = {"value": -25.0}
         self.assertEqual(_interpolate_eco_curve(data, "eco_heat"), 45.0)
         # Clamping above X4
         data["ambient_temp"] = {"value": 25.0}
         self.assertEqual(_interpolate_eco_curve(data, "eco_heat"), 28.0)
+
+    def test_derived_defrost_inference_modes_and_missing_signals(self) -> None:
+        ctrl = CarelController()
+
+        # 1. Heating active + 4-way valve ON + compressor ON -> defrost_active=True
+        heating_defrost = {
+            "power": True,
+            "alarm_active": False,
+            "four_way_valve": True,
+            "compressor_running": True,
+            "unit_run_mode": 1,  # Heating
+            "unit_mode": 4,      # Heat + DHW
+            "ambient_temp": -2.0,
+            "coil_temp": -5.0,
+        }
+        res_def = ctrl.compute_derived_data(heating_defrost, now=1000.0)
+        self.assertTrue(res_def["defrost_active"])
+        self.assertEqual(res_def["operating_state"], "defrost")
+        self.assertEqual(res_def["coil_ambient_delta"], 0.0)
+
+        # 2. Sub-mode flips to 0 (Cooling) while configured strictly for Heating+DHW (4) -> still defrost
+        res_submode = ctrl.compute_derived_data(
+            {
+                "power": True,
+                "four_way_valve": True,
+                "compressor_speed": 42.0,  # fallback without compressor_running DI
+                "unit_run_mode": 0,
+                "unit_mode": 4,
+            },
+            now=1060.0,
+        )
+        self.assertTrue(res_submode["defrost_active"])
+        self.assertEqual(res_submode["operating_state"], "defrost")
+
+        # 3. Genuine Cooling (unit_mode=0, unit_run_mode=0, four_way_valve=True) -> NOT defrost
+        res_cool = ctrl.compute_derived_data(
+            {
+                "power": True,
+                "alarm_active": False,
+                "four_way_valve": True,
+                "compressor_running": True,
+                "unit_run_mode": 0,
+                "unit_mode": 0,
+            },
+            now=1120.0,
+        )
+        self.assertFalse(res_cool["defrost_active"])
+        self.assertEqual(res_cool["operating_state"], "cooling")
+
+        # 4. 4-way valve ON with compressor OFF -> NOT defrost (idle)
+        res_idle = ctrl.compute_derived_data(
+            {
+                "power": True,
+                "alarm_active": False,
+                "four_way_valve": True,
+                "compressor_running": False,
+                "unit_run_mode": 1,
+                "unit_mode": 1,
+            },
+            now=1180.0,
+        )
+        self.assertFalse(res_idle["defrost_active"])
+        self.assertEqual(res_idle["operating_state"], "idle")
+
+        # 5. Missing four_way_valve -> defrost_active omitted
+        res_missing = ctrl.compute_derived_data({"ambient_temp": 3.0}, now=1240.0)
+        self.assertNotIn("defrost_active", res_missing)
+
+    def test_carel_defrost_cycle_durations_24h_counters_and_persistence(self) -> None:
+        ctrl = CarelController()
+        t0 = 100_000.0
+
+        # Normal heating run before defrost (fan ON, coil frosted 5°C below ambient)
+        res0 = ctrl.compute_derived_data(
+            {
+                "power": True,
+                "four_way_valve": False,
+                "compressor_running": True,
+                "fan_running": True,
+                "electric_heater": False,
+                "unit_run_mode": 1,
+                "unit_mode": 1,
+                "ambient_temp": -2.0,
+                "coil_temp": -7.0,
+            },
+            now=t0,
+        )
+        self.assertFalse(res0["defrost_active"])
+        self.assertEqual(res0["operating_state"], "heating")
+        self.assertEqual(res0["coil_ambient_delta"], 5.0)
+        self.assertEqual(res0["compressor_starts_24h"], 1)
+
+        # Defrost starts at t0+600 and runs for 4 minutes while ambient spikes to +4.5°C
+        ctrl.compute_derived_data(
+            {
+                "power": True,
+                "four_way_valve": True,
+                "compressor_running": True,
+                "fan_running": False,
+                "electric_heater": False,
+                "unit_run_mode": 1,
+                "unit_mode": 1,
+                "ambient_temp": 4.5,
+                "coil_temp": 12.0,
+            },
+            now=t0 + 600.0,
+        )
+        res_mid = ctrl.compute_derived_data(
+            {
+                "power": True,
+                "four_way_valve": True,
+                "compressor_running": True,
+                "fan_running": False,
+                "electric_heater": True,
+                "unit_run_mode": 1,
+                "unit_mode": 1,
+                "ambient_temp": 5.0,
+                "coil_temp": 15.0,
+            },
+            now=t0 + 840.0,
+        )
+        self.assertTrue(res_mid["defrost_active"])
+        self.assertEqual(res_mid["ambient_temp_filtered"], -2.0)
+        self.assertEqual(res_mid["ambient_temp_filtered_enhanced"], -2.0)
+        self.assertEqual(res_mid["coil_ambient_delta"], 0.0)
+        self.assertEqual(res_mid["defrost_last_duration"], 4.0)
+        self.assertEqual(res_mid["defrost_count_24h"], 1)
+        self.assertEqual(res_mid["defrost_time_24h"], 4.0)
+
+        # Defrost finishes at t0+840 -> heater stops at t0+1020 (3 min)
+        ctrl.compute_derived_data(
+            {
+                "power": True,
+                "four_way_valve": False,
+                "compressor_running": True,
+                "fan_running": True,
+                "electric_heater": True,
+                "unit_run_mode": 1,
+                "unit_mode": 1,
+                "ambient_temp": 2.0,
+                "coil_temp": -3.0,
+            },
+            now=t0 + 900.0,
+        )
+        res_post = ctrl.compute_derived_data(
+            {
+                "power": True,
+                "four_way_valve": False,
+                "compressor_running": True,
+                "fan_running": True,
+                "electric_heater": False,
+                "unit_run_mode": 1,
+                "unit_mode": 1,
+                "ambient_temp": -1.5,
+                "coil_temp": -4.0,
+            },
+            now=t0 + 1020.0,
+        )
+        self.assertFalse(res_post["defrost_active"])
+        self.assertEqual(res_post["defrost_last_duration"], 5.0)
+        self.assertEqual(res_post["defrost_last_interval"], 2.0)
+        self.assertEqual(res_post["heaters_time_24h"], 3.0)
+
+        # Persistence round-trip across HA restart
+        snapshot = ctrl.export_derived_state(now=t0 + 1020.0)
+        self.assertIsInstance(snapshot, dict)
+        ctrl2 = CarelController()
+        ctrl2.restore_derived_state(snapshot, now=t0 + 1060.0)
+        res_restored = ctrl2.compute_derived_data(
+            {
+                "power": True,
+                "four_way_valve": False,
+                "compressor_running": True,
+                "fan_running": True,
+                "electric_heater": False,
+                "unit_run_mode": 1,
+                "unit_mode": 1,
+                "ambient_temp": -1.5,
+                "coil_temp": -4.0,
+            },
+            now=t0 + 1060.0,
+        )
+        self.assertEqual(res_restored["defrost_count_24h"], 1)
+        self.assertEqual(res_restored["defrost_time_24h"], 5.0)
+        self.assertEqual(res_restored["defrost_last_duration"], 5.0)
+        self.assertEqual(res_restored["compressor_starts_24h"], 1)
 
 
 class TestCarelWritesAndClimate(unittest.IsolatedAsyncioTestCase):
@@ -396,6 +593,54 @@ class TestCarelWritesAndClimate(unittest.IsolatedAsyncioTestCase):
             await self.ctrl.async_set_space_hvac_mode(coord, HVACMode.HEAT, {})
         coord.async_write_register.assert_not_called()
         coord.async_write_coil.assert_not_called()
+
+    async def test_carel_derived_binary_sensor_gating_and_registry_cleanup(self) -> None:
+        """defrost_active on CAREL must be gated behind enable_derived_sensors and pruned when disabled."""
+        coord = MagicMock()
+        coord.controller = self.ctrl
+        coord.last_update_success = True
+        coord.data = {
+            "unit_on": {"value": True, "updated_at": 100.0},
+            "defrost_active": {"value": True, "updated_at": 100.0},
+        }
+        hass = MagicMock()
+        hass.data = {DOMAIN: {self.entry.entry_id: coord}}
+
+        # Default (enable_derived_sensors=False): defrost_active is NOT registered
+        default_entities: list = []
+        self.entry.options = {CONF_ENABLE_DERIVED_SENSORS: False}
+        await async_setup_binary_sensors(hass, self.entry, default_entities.extend)
+        default_keys = {e._key for e in default_entities}
+        self.assertNotIn("defrost_active", default_keys)
+
+        # Enabled (enable_derived_sensors=True): defrost_active IS registered and tracks coordinator cache
+        derived_entities: list = []
+        self.entry.options = {CONF_ENABLE_DERIVED_SENSORS: True}
+        await async_setup_binary_sensors(hass, self.entry, derived_entities.extend)
+        by_key = {e._key: e for e in derived_entities}
+        self.assertIn("defrost_active", by_key)
+        defrost_ent = by_key["defrost_active"]
+        self.assertIsInstance(defrost_ent, SPRSUNBinarySensor)
+        self.assertTrue(defrost_ent.available)
+        self.assertTrue(defrost_ent.is_on)
+
+        # Registry cleanup removes binary_sensor defrost_active when derived option is turned off
+        self.entry.options = {CONF_ENABLE_DERIVED_SENSORS: False}
+        from homeassistant.helpers import entity_registry as er
+
+        reg_mock = MagicMock()
+        stale_entry = MagicMock(
+            domain="binary_sensor",
+            unique_id=f"{self.entry.entry_id}_defrost_active",
+            entity_id="binary_sensor.sprsun_carel_defrost_active",
+            disabled_by=None,
+        )
+        with (
+            patch.object(er, "async_get", return_value=reg_mock),
+            patch.object(er, "async_entries_for_config_entry", return_value=[stale_entry]),
+        ):
+            _sync_entity_registry(hass, self.entry, self.ctrl)
+        reg_mock.async_remove.assert_called_once_with("binary_sensor.sprsun_carel_defrost_active")
 
 
 if __name__ == "__main__":

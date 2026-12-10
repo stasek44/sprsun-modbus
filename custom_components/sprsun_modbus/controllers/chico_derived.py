@@ -5,26 +5,21 @@ from collections.abc import Mapping
 import time
 from typing import Any
 
-from .models import DerivedSensorSpec, extract_cache_value
-
-DEFROST_AMBIENT_HOLD_SECONDS = 420.0
-DEFROST_AMBIENT_MAX_HOLD_SECONDS = 2700.0
-IDLE_AMBIENT_MAX_HOLD_SECONDS = 14400.0
-ROLLING_24H_SECONDS = 86400.0
-RESTART_RESUME_GRACE_SECONDS = 180.0
-
-OPERATING_STATE_OPTIONS: tuple[str, ...] = (
-    "off",
-    "idle",
-    "heating",
-    "cooling",
-    "hot_water",
-    "heating_hot_water",
-    "cooling_hot_water",
-    "defrost",
-    "antilegionella",
-    "alarm",
+from .derived_common import (
+    DEFROST_AMBIENT_HOLD_SECONDS as DEFROST_AMBIENT_HOLD_SECONDS,
+    DEFROST_AMBIENT_MAX_HOLD_SECONDS as DEFROST_AMBIENT_MAX_HOLD_SECONDS,
+    IDLE_AMBIENT_MAX_HOLD_SECONDS as IDLE_AMBIENT_MAX_HOLD_SECONDS,
+    OPERATING_STATE_OPTIONS,
+    BaseCycleDerivedTracker,
+    compute_coil_ambient_delta_value,
+    compute_diff as _compute_diff,
+    get_bit as _get_bit,
+    get_filtered_ambient as _get_filtered_ambient,
+    get_float as _get_float,
+    get_int as _get_int,
+    interpolate_piecewise_linear,
 )
+from .models import DerivedSensorSpec
 
 _ECO_CURVE_KEYS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "hot_water": (
@@ -42,63 +37,12 @@ _ECO_CURVE_KEYS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 }
 
 
-def _get_float(data: Mapping[str, Any] | None, key: str) -> float | None:
-    """Extract float value from coordinator data or return None."""
-    val = extract_cache_value(data, key)
-    if val is None:
-        return None
-    try:
-        return float(val)
-    except (TypeError, ValueError):
-        return None
-
-
-def _get_int(data: Mapping[str, Any] | None, key: str) -> int | None:
-    """Extract integer value from coordinator data or return None."""
-    val = extract_cache_value(data, key)
-    if val is None:
-        return None
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return None
-
-
-def _get_bit(data: Mapping[str, Any] | None, key: str, bit: int) -> bool | None:
-    """Extract boolean bit from a status/control register word."""
-    raw = _get_int(data, key)
-    if raw is None:
-        return None
-    return bool(raw & (1 << bit))
-
-
-def _get_filtered_ambient(data: Mapping[str, Any] | None) -> float | None:
-    """Return best available outdoor temp (enhanced filtered -> filtered -> raw)."""
-    for key in ("ambient_temp_filtered_enhanced", "ambient_temp_filtered", "ambient_temp"):
-        val = _get_float(data, key)
-        if val is not None:
-            return val
-    return None
-
-
-def _compute_diff(data: Mapping[str, Any] | None, minuend_key: str, subtrahend_key: str) -> float | None:
-    """Return rounded difference (minuend - subtrahend) when both inputs are present."""
-    val_a = _get_float(data, minuend_key)
-    val_b = _get_float(data, subtrahend_key)
-    if val_a is None or val_b is None:
-        return None
-    return round(val_a - val_b, 2)
-
-
 def compute_coil_ambient_delta(data: Mapping[str, Any] | None) -> float | None:
     """Return non-negative outdoor-to-coil frost delta (ambient - coil), 0.0 during defrost."""
-    if _get_bit(data, "working_status_register", 7):
-        return 0.0
-    amb = _get_filtered_ambient(data)
-    coil = _get_float(data, "coil_temp")
-    if amb is None or coil is None:
-        return None
-    return round(max(0.0, amb - coil), 2)
+    return compute_coil_ambient_delta_value(
+        data,
+        is_defrost=bool(_get_bit(data, "working_status_register", 7)),
+    )
 
 
 def compute_operating_state(data: Mapping[str, Any] | None) -> str | None:
@@ -181,25 +125,7 @@ def _interpolate_eco_curve(data: Mapping[str, Any] | None, curve_name: str) -> f
             return None
         points.append((x, y))
 
-    points.sort(key=lambda pair: pair[0])
-    # Deduplicate identical ambient breakpoints (keep latest sorted entry)
-    deduped: list[tuple[float, float]] = []
-    for x, y in points:
-        if deduped and deduped[-1][0] == x:
-            deduped[-1] = (x, y)
-        else:
-            deduped.append((x, y))
-
-    if amb <= deduped[0][0]:
-        return round(deduped[0][1], 1)
-    if amb >= deduped[-1][0]:
-        return round(deduped[-1][1], 1)
-
-    for (x0, y0), (x1, y1) in zip(deduped, deduped[1:]):
-        if x0 <= amb <= x1:
-            ratio = (amb - x0) / (x1 - x0)
-            return round(y0 + ratio * (y1 - y0), 1)
-    return round(deduped[-1][1], 1)
+    return interpolate_piecewise_linear(amb, points)
 
 
 def compute_eco_curve_setpoint(data: Mapping[str, Any] | None) -> float | None:
@@ -251,430 +177,51 @@ def compute_estimated_power(data: Mapping[str, Any] | None) -> float | None:
     return round(max(0.0, est), 1)
 
 
-class _ActiveDurationTracker:
-    """Track elapsed duration (minutes) of an active boolean cycle and hold last value."""
-
-    def __init__(self) -> None:
-        self._active_since: float | None = None
-        self._last_duration_min: float = 0.0
-        self._last_completed_duration_min: float | None = None
-
-    @property
-    def last_completed_duration_min(self) -> float | None:
-        """Return duration (minutes) of the most recently finished cycle, if any."""
-        return self._last_completed_duration_min
-
-    def update(self, is_active: bool | None, now: float) -> float | None:
-        """Update cycle state and return current or last completed duration in minutes."""
-        if is_active is None:
-            return None
-        if is_active:
-            if self._active_since is None:
-                self._active_since = now
-            elapsed = round(max(0.0, (now - self._active_since) / 60.0), 1)
-            self._last_duration_min = elapsed
-            return elapsed
-        if self._active_since is not None:
-            completed = round(max(0.0, (now - self._active_since) / 60.0), 1)
-            self._last_duration_min = completed
-            self._last_completed_duration_min = completed
-            self._active_since = None
-        return self._last_duration_min
-
-    def export_state(self, now: float) -> dict[str, Any]:
-        """Serialize cycle duration state for persistent storage."""
-        return {
-            "active_since": self._active_since,
-            "last_duration_min": self._last_duration_min,
-            "last_completed_duration_min": self._last_completed_duration_min,
-            "last_seen": now,
-        }
-
-    def restore_state(self, state: Mapping[str, Any], now: float) -> None:
-        """Restore persisted cycle duration state across HA restarts."""
-        try:
-            self._last_duration_min = max(0.0, float(state.get("last_duration_min", 0.0)))
-        except (TypeError, ValueError):
-            self._last_duration_min = 0.0
-
-        raw_completed = state.get("last_completed_duration_min")
-        self._last_completed_duration_min = None
-        if raw_completed is not None:
-            try:
-                self._last_completed_duration_min = max(0.0, float(raw_completed))
-            except (TypeError, ValueError):
-                self._last_completed_duration_min = None
-
-        raw_active = state.get("active_since")
-        self._active_since = None
-        if raw_active is not None:
-            try:
-                active_since = float(raw_active)
-                last_seen = float(state.get("last_seen", now))
-            except (TypeError, ValueError):
-                return
-            if active_since <= now:
-                if (now - last_seen) <= RESTART_RESUME_GRACE_SECONDS:
-                    self._active_since = active_since
-                else:
-                    closed_end = min(max(active_since, last_seen), now)
-                    completed = round(max(0.0, (closed_end - active_since) / 60.0), 1)
-                    self._last_duration_min = completed
-                    self._last_completed_duration_min = completed
-
-
-class _DefrostIntervalTracker:
-    """Track elapsed time (minutes) since last defrost ended and hold completed interval."""
-
-    def __init__(self) -> None:
-        self._last_end_ts: float | None = None
-        self._was_active: bool = False
-        self._held_interval_min: float = 0.0
-
-    def update(self, is_defrost: bool | None, now: float) -> float | None:
-        """Update defrost interval state and return live or held interval in minutes."""
-        if is_defrost is None:
-            return None
-        if is_defrost:
-            if not self._was_active:
-                if self._last_end_ts is not None:
-                    self._held_interval_min = round(max(0.0, (now - self._last_end_ts) / 60.0), 1)
-                self._was_active = True
-            return self._held_interval_min
-
-        if self._was_active:
-            self._last_end_ts = now
-            self._was_active = False
-            self._held_interval_min = 0.0
-            return 0.0
-
-        if self._last_end_ts is not None:
-            return round(max(0.0, (now - self._last_end_ts) / 60.0), 1)
-        return 0.0
-
-    def export_state(self, now: float) -> dict[str, Any]:
-        """Serialize defrost interval state for persistent storage."""
-        return {
-            "last_end_ts": self._last_end_ts,
-            "was_active": self._was_active,
-            "held_interval_min": self._held_interval_min,
-            "last_seen": now,
-        }
-
-    def restore_state(self, state: Mapping[str, Any], now: float) -> None:
-        """Restore defrost interval state across HA restarts."""
-        raw_end = state.get("last_end_ts")
-        self._last_end_ts = None
-        if raw_end is not None:
-            try:
-                end_ts = float(raw_end)
-                if end_ts <= now:
-                    self._last_end_ts = end_ts
-            except (TypeError, ValueError):
-                self._last_end_ts = None
-        self._was_active = bool(state.get("was_active", False))
-        try:
-            self._held_interval_min = max(0.0, float(state.get("held_interval_min", 0.0)))
-        except (TypeError, ValueError):
-            self._held_interval_min = 0.0
-
-
-class _RollingWindowTracker:
-    """Track cycle count and active duration (minutes) across a rolling 24h window."""
-
-    def __init__(self) -> None:
-        self._intervals: list[tuple[float, float]] = []
-        self._active_start: float | None = None
-
-    def _prune(self, now: float) -> float:
-        cutoff = now - ROLLING_24H_SECONDS
-        self._intervals = [(s, e) for s, e in self._intervals if e > cutoff]
-        return cutoff
-
-    def update(self, is_active: bool | None, now: float) -> tuple[int, float] | None:
-        """Update rolling 24h interval state and return (count, total_minutes)."""
-        if is_active is None:
-            if not self._intervals and self._active_start is None:
-                return None
-            cutoff = self._prune(now)
-        else:
-            if is_active:
-                if self._active_start is None:
-                    self._active_start = now
-            elif self._active_start is not None:
-                if now >= self._active_start:
-                    self._intervals.append((self._active_start, now))
-                self._active_start = None
-            cutoff = self._prune(now)
-
-        count = len(self._intervals) + (1 if self._active_start is not None else 0)
-        total_seconds = sum(
-            max(0.0, end - max(start, cutoff)) for start, end in self._intervals
-        )
-        if self._active_start is not None:
-            total_seconds += max(0.0, now - max(self._active_start, cutoff))
-        return count, round(total_seconds / 60.0, 1)
-
-    def export_state(self, now: float) -> dict[str, Any]:
-        """Serialize rolling 24h window state for persistent storage."""
-        self._prune(now)
-        return {
-            "intervals": [[s, e] for s, e in self._intervals],
-            "active_start": self._active_start,
-            "last_seen": now,
-        }
-
-    def restore_state(self, state: Mapping[str, Any], now: float) -> None:
-        """Restore persisted rolling 24h window state, guarding against long outages."""
-        cutoff = now - ROLLING_24H_SECONDS
-        restored: list[tuple[float, float]] = []
-        raw_intervals = state.get("intervals", [])
-        if isinstance(raw_intervals, list):
-            for pair in raw_intervals:
-                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-                    continue
-                try:
-                    start = float(pair[0])
-                    end = float(pair[1])
-                except (TypeError, ValueError):
-                    continue
-                if end >= start and end > cutoff and start <= now:
-                    restored.append((start, min(end, now)))
-        self._intervals = restored
-
-        raw_active = state.get("active_start")
-        self._active_start = None
-        if raw_active is not None:
-            try:
-                active_start = float(raw_active)
-                last_seen = float(state.get("last_seen", now))
-            except (TypeError, ValueError):
-                return
-            if active_start <= now:
-                if (now - last_seen) <= RESTART_RESUME_GRACE_SECONDS:
-                    self._active_start = active_start
-                else:
-                    closed_end = min(max(active_start, last_seen), now)
-                    if closed_end > cutoff:
-                        self._intervals.append((active_start, closed_end))
-
-
-class ChicoDerivedTracker:
+class ChicoDerivedTracker(BaseCycleDerivedTracker):
     """Stateful per-controller tracker for time-dependent CHICO derived sensors."""
-
-    def __init__(self) -> None:
-        """Initialize trackers for ambient defrost filtering and cycle durations."""
-        self._last_non_defrost_ambient: float | None = None
-        self._held_ambient: float | None = None
-        self._was_defrost: bool = False
-        self._post_defrost_start_ts: float | None = None
-        self._last_ambient_poll_ts: float | None = None
-        self._fan_run_after_defrost_s: float = 0.0
-        self._enh_last_valid_ambient: float | None = None
-        self._enh_held_ambient: float | None = None
-        self._enh_was_defrost: bool = False
-        self._enh_was_fan_running: bool = True
-        self._enh_idle_start_ts: float | None = None
-        self._enh_last_poll_ts: float | None = None
-        self._enh_fan_run_s: float = 0.0
-        self._compressor_duration = _ActiveDurationTracker()
-        self._defrost_duration = _ActiveDurationTracker()
-        self._defrost_interval = _DefrostIntervalTracker()
-        self._defrost_24h = _RollingWindowTracker()
-        self._compressor_24h = _RollingWindowTracker()
-        self._heaters_24h = _RollingWindowTracker()
 
     def update_ambient_filtered(self, data: Mapping[str, Any], now: float) -> float | None:
         """Freeze ambient temp during defrost and hold post-defrost for 7m of fan runtime (45m cap)."""
-        raw_amb = _get_float(data, "ambient_temp")
-        if raw_amb is None:
-            return None
-
-        defrost = bool(_get_bit(data, "working_status_register", 7))
-        if defrost:
-            if not self._was_defrost:
-                self._held_ambient = (
-                    self._last_non_defrost_ambient
-                    if self._last_non_defrost_ambient is not None
-                    else raw_amb
-                )
-            self._was_defrost = True
-            self._post_defrost_start_ts = None
-            self._last_ambient_poll_ts = now
-            self._fan_run_after_defrost_s = 0.0
-            return self._held_ambient
-
-        if self._was_defrost:
-            self._was_defrost = False
-            self._post_defrost_start_ts = now
-            self._last_ambient_poll_ts = now
-            self._fan_run_after_defrost_s = 0.0
-
-        if self._post_defrost_start_ts is not None and self._held_ambient is not None:
-            dt = max(0.0, now - self._last_ambient_poll_ts) if self._last_ambient_poll_ts is not None else 0.0
-            self._last_ambient_poll_ts = now
-            fan_bit = _get_bit(data, "output_symbol_1", 5)
-            # Treat missing output_symbol_1 as running to preserve wall-clock cooldown on minimal payloads
-            fan_running = True if fan_bit is None else bool(fan_bit)
-            if fan_running:
-                self._fan_run_after_defrost_s += dt
-
-            within_fan_window = self._fan_run_after_defrost_s < DEFROST_AMBIENT_HOLD_SECONDS
-            within_wall_cap = (now - self._post_defrost_start_ts) < DEFROST_AMBIENT_MAX_HOLD_SECONDS
-            if within_fan_window and within_wall_cap and raw_amb > self._held_ambient:
-                return self._held_ambient
-
-            self._post_defrost_start_ts = None
-            self._last_ambient_poll_ts = None
-            self._fan_run_after_defrost_s = 0.0
-            self._held_ambient = None
-
-        self._last_non_defrost_ambient = raw_amb
-        return raw_amb
+        return self.filter_ambient(
+            _get_float(data, "ambient_temp"),
+            defrost=bool(_get_bit(data, "working_status_register", 7)),
+            fan_running=_get_bit(data, "output_symbol_1", 5),
+            now=now,
+        )
 
     def update_ambient_filtered_enhanced(self, data: Mapping[str, Any], now: float) -> float | None:
         """Filter upward ambient spikes during defrost and idle/standby (fan OFF) with 7m fan cooldown."""
-        raw_amb = _get_float(data, "ambient_temp")
-        if raw_amb is None:
-            return None
-
-        defrost = bool(_get_bit(data, "working_status_register", 7))
-        fan_bit = _get_bit(data, "output_symbol_1", 5)
-        # Treat missing output_symbol_1 as running to preserve compatibility on minimal payloads
-        fan_running = True if fan_bit is None else bool(fan_bit)
-
-        if defrost:
-            if not self._enh_was_defrost and self._enh_held_ambient is None:
-                self._enh_held_ambient = (
-                    self._enh_last_valid_ambient
-                    if self._enh_last_valid_ambient is not None
-                    else raw_amb
-                )
-            elif self._enh_held_ambient is None:
-                self._enh_held_ambient = raw_amb
-            self._enh_was_defrost = True
-            self._enh_was_fan_running = False
-            self._enh_idle_start_ts = None
-            self._enh_last_poll_ts = now
-            self._enh_fan_run_s = 0.0
-            return self._enh_held_ambient
-
-        self._enh_was_defrost = False
-
-        if not fan_running:
-            if self._enh_held_ambient is None:
-                self._enh_held_ambient = (
-                    self._enh_last_valid_ambient
-                    if self._enh_last_valid_ambient is not None
-                    else raw_amb
-                )
-            if self._enh_idle_start_ts is None:
-                self._enh_idle_start_ts = now
-            self._enh_was_fan_running = False
-            self._enh_last_poll_ts = now
-            self._enh_fan_run_s = 0.0
-
-            # Allow real outdoor cooling during idle while blocking upward heat-soak spikes
-            if raw_amb <= self._enh_held_ambient:
-                self._enh_held_ambient = raw_amb
-                self._enh_last_valid_ambient = raw_amb
-                return raw_amb
-
-            if (now - self._enh_idle_start_ts) < IDLE_AMBIENT_MAX_HOLD_SECONDS:
-                return self._enh_held_ambient
-
-            # Cap expired after long idle/off: refresh baseline and release
-            self._enh_held_ambient = None
-            self._enh_idle_start_ts = None
-            self._enh_last_valid_ambient = raw_amb
-            return raw_amb
-
-        self._enh_idle_start_ts = None
-
-        if self._enh_held_ambient is not None:
-            dt = (
-                max(0.0, now - self._enh_last_poll_ts)
-                if self._enh_was_fan_running and self._enh_last_poll_ts is not None
-                else 0.0
-            )
-            self._enh_was_fan_running = True
-            self._enh_last_poll_ts = now
-            self._enh_fan_run_s += dt
-
-            if self._enh_fan_run_s < DEFROST_AMBIENT_HOLD_SECONDS and raw_amb > self._enh_held_ambient:
-                return self._enh_held_ambient
-
-            self._enh_held_ambient = None
-            self._enh_fan_run_s = 0.0
-            self._enh_last_poll_ts = None
-
-        self._enh_was_fan_running = True
-        self._enh_last_valid_ambient = raw_amb
-        return raw_amb
+        return self.filter_ambient_enhanced(
+            _get_float(data, "ambient_temp"),
+            defrost=bool(_get_bit(data, "working_status_register", 7)),
+            fan_running=_get_bit(data, "output_symbol_1", 5),
+            now=now,
+        )
 
     def compute(self, data: Mapping[str, Any], now: float | None = None) -> dict[str, Any]:
         """Compute all derived sensor values from the current coordinator snapshot."""
         ts = time.time() if now is None else float(now)
-        results: dict[str, Any] = {}
-
-        # Update stateful sensors first so downstream derived formulas can reuse filtered ambient
-        amb_filtered = self.update_ambient_filtered(data, ts)
-        if amb_filtered is not None:
-            results["ambient_temp_filtered"] = amb_filtered
-        amb_filtered_enhanced = self.update_ambient_filtered_enhanced(data, ts)
-        if amb_filtered_enhanced is not None:
-            results["ambient_temp_filtered_enhanced"] = amb_filtered_enhanced
-
-        comp_dur = self._compressor_duration.update(
-            _get_bit(data, "output_symbol_1", 0),
-            ts,
-        )
-        if comp_dur is not None:
-            results["compressor_last_run_duration"] = comp_dur
-        if self._compressor_duration.last_completed_duration_min is not None:
-            results["compressor_last_completed_duration"] = (
-                self._compressor_duration.last_completed_duration_min
-            )
-
-        defr_dur = self._defrost_duration.update(
-            _get_bit(data, "working_status_register", 7),
-            ts,
-        )
-        if defr_dur is not None:
-            results["defrost_last_duration"] = defr_dur
-
-        defr_int = self._defrost_interval.update(
-            _get_bit(data, "working_status_register", 7),
-            ts,
-        )
-        if defr_int is not None:
-            results["defrost_last_interval"] = defr_int
-
         defrost_bit = _get_bit(data, "working_status_register", 7)
         comp_bit = _get_bit(data, "output_symbol_1", 0)
+        fan_bit = _get_bit(data, "output_symbol_1", 5)
         heat_h = _get_bit(data, "output_symbol_2", 5)
         hw_h = _get_bit(data, "output_symbol_2", 7)
         heaters_on = None if (heat_h is None and hw_h is None) else bool(heat_h or hw_h)
 
-        defrost_stats = self._defrost_24h.update(defrost_bit, ts)
-        if defrost_stats is not None:
-            results["defrost_count_24h"] = defrost_stats[0]
-            results["defrost_time_24h"] = defrost_stats[1]
-
-        comp_stats = self._compressor_24h.update(comp_bit, ts)
-        if comp_stats is not None:
-            results["compressor_starts_24h"] = comp_stats[0]
-            results["compressor_runtime_24h"] = comp_stats[1]
-
-        heater_stats = self._heaters_24h.update(heaters_on, ts)
-        if heater_stats is not None:
-            results["heaters_time_24h"] = heater_stats[1]
+        results = self.compute_cycle_metrics(
+            _get_float(data, "ambient_temp"),
+            defrost=defrost_bit,
+            comp_on=comp_bit,
+            fan_running=fan_bit,
+            heaters_on=heaters_on,
+            now=ts,
+        )
 
         merged: dict[str, Any] = dict(data)
-        if amb_filtered is not None:
-            merged["ambient_temp_filtered"] = amb_filtered
-        if amb_filtered_enhanced is not None:
-            merged["ambient_temp_filtered_enhanced"] = amb_filtered_enhanced
+        if "ambient_temp_filtered" in results:
+            merged["ambient_temp_filtered"] = results["ambient_temp_filtered"]
+        if "ambient_temp_filtered_enhanced" in results:
+            merged["ambient_temp_filtered_enhanced"] = results["ambient_temp_filtered_enhanced"]
 
         for spec in CHICO_DERIVED_SENSORS:
             if spec.key in results:
@@ -685,58 +232,6 @@ class ChicoDerivedTracker:
                 merged[spec.key] = val
 
         return results
-
-    def export_state(self, now: float | None = None) -> dict[str, Any]:
-        """Export rolling 24h counter intervals and cycle duration trackers for persistent storage."""
-        ts = time.time() if now is None else float(now)
-        return {
-            "defrost_24h": self._defrost_24h.export_state(ts),
-            "compressor_24h": self._compressor_24h.export_state(ts),
-            "heaters_24h": self._heaters_24h.export_state(ts),
-            "compressor_duration": self._compressor_duration.export_state(ts),
-            "defrost_duration": self._defrost_duration.export_state(ts),
-            "defrost_interval": self._defrost_interval.export_state(ts),
-        }
-
-    def restore_state(self, state: Mapping[str, Any], now: float | None = None) -> None:
-        """Restore persisted rolling 24h counter intervals and cycle duration trackers."""
-        if not isinstance(state, Mapping):
-            return
-        ts = time.time() if now is None else float(now)
-        if isinstance(state.get("defrost_24h"), Mapping):
-            self._defrost_24h.restore_state(state["defrost_24h"], ts)
-        if isinstance(state.get("compressor_24h"), Mapping):
-            self._compressor_24h.restore_state(state["compressor_24h"], ts)
-        if isinstance(state.get("heaters_24h"), Mapping):
-            self._heaters_24h.restore_state(state["heaters_24h"], ts)
-
-        if isinstance(state.get("compressor_duration"), Mapping):
-            self._compressor_duration.restore_state(state["compressor_duration"], ts)
-        elif self._compressor_24h._intervals or self._compressor_24h._active_start is not None:
-            if self._compressor_24h._intervals:
-                last_s, last_e = self._compressor_24h._intervals[-1]
-                completed = round(max(0.0, (last_e - last_s) / 60.0), 1)
-                self._compressor_duration._last_completed_duration_min = completed
-                self._compressor_duration._last_duration_min = completed
-            if self._compressor_24h._active_start is not None:
-                self._compressor_duration._active_since = self._compressor_24h._active_start
-
-        if isinstance(state.get("defrost_duration"), Mapping):
-            self._defrost_duration.restore_state(state["defrost_duration"], ts)
-        elif self._defrost_24h._intervals or self._defrost_24h._active_start is not None:
-            if self._defrost_24h._intervals:
-                last_s, last_e = self._defrost_24h._intervals[-1]
-                self._defrost_duration._last_duration_min = round(
-                    max(0.0, (last_e - last_s) / 60.0), 1
-                )
-            if self._defrost_24h._active_start is not None:
-                self._defrost_duration._active_since = self._defrost_24h._active_start
-
-        if isinstance(state.get("defrost_interval"), Mapping):
-            self._defrost_interval.restore_state(state["defrost_interval"], ts)
-        elif self._defrost_24h._intervals:
-            self._defrost_interval._last_end_ts = self._defrost_24h._intervals[-1][1]
-            self._defrost_interval._was_active = self._defrost_24h._active_start is not None
 
 
 CHICO_DERIVED_SENSORS: tuple[DerivedSensorSpec, ...] = (
