@@ -797,3 +797,15 @@ CAREL_EXPERT_SWITCHES: tuple[SwitchSpec, ...] = (
         is_expert=True,
     ),
 )
+
+CAREL_DERIVED_BINARY_SENSORS: tuple[BinarySensorSpec, ...] = (
+    BinarySensorSpec(
+        key="defrost_active",
+        name="Defrost Active",
+        address=-1,
+        bit=None,
+        space=RegisterSpace.DISCRETE_INPUT,
+        diagnostic=False,
+        enabled_default=True,
+    ),
+)

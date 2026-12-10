@@ -99,6 +99,7 @@ class TestDashboardTemplatesAndI18n(unittest.TestCase):
                 | {("sensor", s.key) for s in ctrl.get_derived_sensors()}
                 | {("binary_sensor", s.key) for s in ctrl.get_binary_sensors()}
                 | {("binary_sensor", s.key) for s in ctrl.get_expert_binary_sensors()}
+                | {("binary_sensor", s.key) for s in ctrl.get_derived_binary_sensors()}
                 | {("number", s.key) for s in ctrl.get_numbers()}
                 | {("number", s.key) for s in ctrl.get_expert_numbers()}
                 | {("select", s.key) for s in ctrl.get_selects()}
@@ -206,6 +207,31 @@ class TestDashboardBackend(unittest.IsolatedAsyncioTestCase):
         self.assertIn("sensor.custom_state_entity", ctx["derived_entity_ids"])
         self.assertIn("sensor.pompa_ciepla_defrost_count_24h", ctx["derived_entity_ids"])
         self.assertIn("number.pompa_ciepla_h01_defrost_frequency", ctx["expert_entity_ids"])
+
+    def test_build_dashboard_context_includes_carel_derived_binary_sensor(self):
+        """CAREL derived binary_sensor (defrost_active) must appear in derived_entity_ids."""
+        from homeassistant.helpers import entity_registry as er
+
+        entry = MagicMock()
+        entry.entry_id = "entry_carel"
+        entry.title = "SPRSUN Carel"
+        entry.data = {CONF_CONTROLLER_TYPE: "carel"}
+        entry.options = {CONF_ENABLE_DERIVED_SENSORS: False}
+
+        hass = MagicMock()
+        hass.data = {}
+        hass.config_entries = MagicMock()
+        hass.config_entries.async_entries.return_value = [entry]
+
+        with (
+            patch.object(er, "async_get", return_value=MagicMock()),
+            patch.object(er, "async_entries_for_config_entry", return_value=[]),
+        ):
+            ctx = build_dashboard_context(hass)
+
+        self.assertEqual(ctx["controller_type"], "carel")
+        self.assertIn("binary_sensor.sprsun_carel_defrost_active", ctx["derived_entity_ids"])
+        self.assertIn("sensor.sprsun_carel_defrost_count_24h", ctx["derived_entity_ids"])
 
     def test_build_dashboard_context_without_entries(self):
         """Context returns clean defaults when no config entry is present."""

@@ -115,7 +115,10 @@ function filterCardNode(card, hiddenSet) {
   if (typeof card.entity === "string" && hiddenSet.has(card.entity)) {
     return null;
   }
-  if (card.type === "history-graph" && Array.isArray(card.entities)) {
+  if (
+    (card.type === "history-graph" || card.type === "entities") &&
+    Array.isArray(card.entities)
+  ) {
     const kept = card.entities.filter((item) => {
       const eid = typeof item === "string" ? item : item?.entity;
       return !eid || !hiddenSet.has(eid);
@@ -286,8 +289,13 @@ function applyOptionalEntityNotices(views, context, translations, opts = {}) {
           }
         }
 
+        if (cards.length === 0 || cards.every((c) => c?.type === "heading")) {
+          return null;
+        }
+
         return { ...sec, cards };
-      });
+      })
+      .filter(Boolean);
 
     if (expertOff && viewIdx === 3) {
       nextSections.push({

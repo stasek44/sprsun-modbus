@@ -107,6 +107,19 @@
               "name": "[[t:carel_fan_mode]]",
               "icon": "mdi:fan",
               "color": "teal"
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:sensor:operating_state]]",
+              "name": "[[t:operating_state]]",
+              "icon": "mdi:state-machine"
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:binary_sensor:defrost_active]]",
+              "name": "[[t:defrost_active]]",
+              "icon": "mdi:snowflake-melt",
+              "color": "cyan"
             }
           ]
         },
@@ -335,6 +348,11 @@
             },
             {
               "type": "tile",
+              "entity": "[[ent:sensor:fan2_rpm_feedback]]",
+              "icon": "mdi:fan"
+            },
+            {
+              "type": "tile",
               "entity": "[[ent:sensor:coil_temp]]",
               "name": "[[t:outdoor_coil_temp]]",
               "icon": "mdi:snowflake-thermometer"
@@ -403,6 +421,90 @@
               "entity": "[[ent:sensor:eco_heating_setpoint]]",
               "name": "[[t:eco_curve_target]]",
               "icon": "mdi:chart-line"
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "column_span": 3,
+          "cards": [
+            {
+              "type": "heading",
+              "heading": "[[t:heading_view_optimization_24h_frost_defrost_power_analysis]]",
+              "icon": "mdi:snowflake-melt"
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:binary_sensor:defrost_active]]",
+              "name": "[[t:defrost_active]]",
+              "icon": "mdi:snowflake-melt",
+              "color": "blue"
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:sensor:defrost_last_duration]]",
+              "name": "[[t:defrost_duration]]",
+              "icon": "mdi:timer-sand",
+              "color": "blue"
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:sensor:defrost_last_interval]]",
+              "name": "[[t:defrost_interval]]",
+              "icon": "mdi:history",
+              "color": "indigo"
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:sensor:defrost_count_24h]]",
+              "name": "[[t:defrost_count_24h]]",
+              "icon": "mdi:counter"
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:sensor:defrost_time_24h]]",
+              "name": "[[t:total_defrost_time_24h]]",
+              "icon": "mdi:clock-alert-outline"
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:sensor:coil_ambient_delta]]",
+              "name": "[[t:frost_load_outdoor_coil_c]]",
+              "icon": "mdi:snowflake-thermometer"
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:sensor:compressor_starts_24h]]",
+              "name": "[[t:compressor_starts_24h]]",
+              "icon": "mdi:restart"
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:sensor:heaters_time_24h]]",
+              "name": "[[t:electric_heaters_time_24h]]",
+              "icon": "mdi:radiator-disabled"
+            },
+            {
+              "type": "history-graph",
+              "title": "[[t:view_optimization_title_2]]",
+              "hours_to_show": 24,
+              "grid_options": {
+                "columns": "full"
+              },
+              "entities": [
+                {
+                  "entity": "[[ent:sensor:coil_ambient_delta]]",
+                  "name": "[[t:frost_load_outdoor_coil_c]]"
+                },
+                {
+                  "entity": "[[ent:sensor:ambient_temp_filtered_enhanced]]",
+                  "name": "[[t:outdoor_filtered_c]]"
+                },
+                {
+                  "entity": "[[ent:binary_sensor:defrost_active]]",
+                  "name": "[[t:defrost_active_2]]"
+                }
+              ]
             }
           ]
         },
@@ -544,6 +646,10 @@
                 {
                   "entity": "[[ent:binary_sensor:four_way_valve]]",
                   "name": "[[t:4_way_valve_on_cool_defrost]]"
+                },
+                {
+                  "entity": "[[ent:binary_sensor:defrost_active]]",
+                  "name": "[[t:defrost_active]]"
                 },
                 {
                   "entity": "[[ent:binary_sensor:electric_heater]]"

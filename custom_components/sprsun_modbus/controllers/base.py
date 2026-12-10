@@ -93,6 +93,10 @@ class ControllerBase(ABC):
         """Return controller-derived/calculated sensor specifications."""
         return ()
 
+    def get_derived_binary_sensors(self) -> tuple[BinarySensorSpec, ...]:
+        """Return controller-derived/calculated binary sensor specifications."""
+        return ()
+
     def compute_derived_data(
         self,
         data: Mapping[str, Any],

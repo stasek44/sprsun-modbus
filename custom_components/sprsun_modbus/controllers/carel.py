@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
 import logging
+import time
 from typing import TYPE_CHECKING, Any
 
 from .base import ControllerBase
@@ -13,6 +14,7 @@ from .carel_registers import (
     CAREL_BUTTONS,
     CAREL_CORE_BINARY_SENSORS,
     CAREL_CORE_SENSORS,
+    CAREL_DERIVED_BINARY_SENSORS,
     CAREL_EXPERT_NUMBERS,
     CAREL_EXPERT_SELECTS,
     CAREL_EXPERT_SWITCHES,
@@ -23,6 +25,17 @@ from .carel_registers import (
     CAREL_RW_BATCHES,
     CAREL_SELECTS,
     CAREL_SWITCHES,
+)
+from .derived_common import (
+    OPERATING_STATE_OPTIONS,
+    BaseCycleDerivedTracker,
+    compute_coil_ambient_delta_value,
+    compute_diff,
+    get_bool,
+    get_filtered_ambient,
+    get_float,
+    get_int,
+    interpolate_piecewise_linear,
 )
 from .modbus_helpers import (
     ModbusBatchError,
@@ -77,30 +90,118 @@ _CAREL_RAW_TO_FAN_MODE: dict[int, str] = {v: k for k, v in _CAREL_FAN_MODE_TO_RA
 
 def _as_float(data: Mapping[str, Any] | None, key: str) -> float | None:
     """Safely extract float from coordinator data."""
-    raw = extract_cache_value(data, key)
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
-        return None
+    return get_float(data, key)
 
 
-def _compute_water_delta_t(data: Mapping[str, Any] | None) -> float | None:
-    """Compute outlet - inlet water temperature delta."""
-    inlet = _as_float(data, "inlet_temp")
-    outlet = _as_float(data, "outlet_temp")
-    if inlet is None or outlet is None:
+def _is_carel_compressor_running(data: Mapping[str, Any] | None) -> bool | None:
+    """Return True if CAREL compressor is running (DI 179 with Holding 205 fallback)."""
+    comp_di = get_bool(data, "compressor_running")
+    if comp_di is not None:
+        return comp_di
+    speed = get_float(data, "compressor_speed")
+    if speed is not None:
+        return speed > 0.0
+    return None
+
+
+def _is_carel_fan_running(data: Mapping[str, Any] | None) -> bool | None:
+    """Return True if CAREL outdoor fan is running (DI 180 with fan_output fallback)."""
+    fan_di = get_bool(data, "fan_running")
+    if fan_di is not None:
+        return fan_di
+    fan_out = get_float(data, "fan_output")
+    if fan_out is not None:
+        return fan_out > 0.0
+    return None
+
+
+def _is_carel_heater_on(data: Mapping[str, Any] | None) -> bool | None:
+    """Return True if CAREL backup electric heater (DI 12) is active."""
+    return get_bool(data, "electric_heater")
+
+
+def _is_carel_defrost(data: Mapping[str, Any] | None) -> bool | None:
+    """Infer active reverse-cycle defrost from 4-way valve (DI 7), compressor, and active mode."""
+    four_way = get_bool(data, "four_way_valve")
+    if four_way is None:
         return None
-    return round(outlet - inlet, 1)
+    if not four_way:
+        return False
+
+    comp_on = _is_carel_compressor_running(data)
+    if comp_on is None:
+        return None
+    if not comp_on:
+        return False
+
+    run_mode = get_int(data, "unit_run_mode")
+    unit_mode = get_int(data, "unit_mode")
+    # Heating (1) / Hot Water (2) with 4-way valve energized is reverse-cycle defrost.
+    if run_mode in (1, 2):
+        return True
+    # If controller reports Cooling sub-mode (0) while configured only for Heating/DHW (1, 2, 4), treat as defrost.
+    if unit_mode in (1, 2, 4):
+        return True
+    return False
+
+
+def _compute_carel_operating_state(data: Mapping[str, Any] | None) -> str | None:
+    """Resolve human-readable CAREL operating state."""
+    if get_bool(data, "alarm_active") is True:
+        return "alarm"
+
+    powered = get_bool(data, "power")
+    if powered is None:
+        powered = get_bool(data, "unit_on")
+    if powered is False:
+        return "off"
+
+    unit_status = get_int(data, "unit_status")
+    if powered is None and unit_status in (2, 3, 4, 5, 6, 9, 10):
+        return "off"
+
+    if _is_carel_defrost(data) is True:
+        return "defrost"
+
+    comp_on = _is_carel_compressor_running(data)
+    heater_on = _is_carel_heater_on(data)
+    if comp_on is None and heater_on is None and powered is None:
+        return None
+
+    if not comp_on and not heater_on:
+        return "idle"
+
+    run_mode = get_int(data, "unit_run_mode")
+    unit_mode = get_int(data, "unit_mode")
+    three_way = bool(get_bool(data, "three_way_valve"))
+
+    if run_mode == 2 or (run_mode is None and three_way):
+        return "hot_water"
+    if run_mode == 0:
+        return "cooling"
+    if run_mode == 1:
+        return "heating"
+    if unit_mode == 2:
+        return "hot_water"
+    if unit_mode in (0, 3):
+        return "cooling"
+    return "heating"
+
+
+def _compute_carel_coil_ambient_delta(data: Mapping[str, Any] | None) -> float | None:
+    """Return non-negative outdoor-to-coil frost delta, clamped to 0.0 during defrost."""
+    return compute_coil_ambient_delta_value(
+        data,
+        is_defrost=bool(_is_carel_defrost(data)),
+    )
 
 
 def _interpolate_eco_curve(
     data: Mapping[str, Any] | None,
     prefix: str,
 ) -> float | None:
-    """Linearly interpolate a 4-point CAREL ECO curve (X1..X4, Y1..Y4) at ambient_temp."""
-    ambient = _as_float(data, "ambient_temp")
+    """Linearly interpolate a 4-point CAREL ECO curve (X1..X4, Y1..Y4) at filtered ambient."""
+    ambient = get_filtered_ambient(data)
     if ambient is None:
         return None
 
@@ -112,28 +213,98 @@ def _interpolate_eco_curve(
             return None
         points.append((x_val, y_val))
 
-    points.sort(key=lambda pt: pt[0])
+    return interpolate_piecewise_linear(ambient, points)
 
-    if ambient <= points[0][0]:
-        return round(points[0][1], 1)
-    if ambient >= points[-1][0]:
-        return round(points[-1][1], 1)
 
-    for (x0, y0), (x1, y1) in zip(points, points[1:]):
-        if ambient <= x1:
-            if x1 == x0:
-                return round(y1, 1)
-            ratio = (ambient - x0) / (x1 - x0)
-            return round(y0 + ratio * (y1 - y0), 1)
+class CarelDerivedTracker(BaseCycleDerivedTracker):
+    """Stateful per-controller tracker for CAREL defrost, cycle durations, and 24h counters."""
 
-    return round(points[-1][1], 1)
+    def compute(self, data: Mapping[str, Any], now: float | None = None) -> dict[str, Any]:
+        """Compute all CAREL derived sensor and derived binary sensor values."""
+        ts = time.time() if now is None else float(now)
+        defrost = _is_carel_defrost(data)
+        comp_on = _is_carel_compressor_running(data)
+        fan_running = _is_carel_fan_running(data)
+        heaters_on = _is_carel_heater_on(data)
+
+        results = self.compute_cycle_metrics(
+            get_float(data, "ambient_temp"),
+            defrost=defrost,
+            comp_on=comp_on,
+            fan_running=fan_running,
+            heaters_on=heaters_on,
+            now=ts,
+        )
+        if defrost is not None:
+            results["defrost_active"] = defrost
+
+        merged: dict[str, Any] = dict(data)
+        for key in ("ambient_temp_filtered", "ambient_temp_filtered_enhanced", "defrost_active"):
+            if key in results:
+                merged[key] = results[key]
+
+        for spec in CAREL_DERIVED_SENSORS:
+            if spec.key in results:
+                continue
+            val = spec.value_fn(merged)
+            if val is not None:
+                results[spec.key] = val
+                merged[spec.key] = val
+
+        return results
 
 
 CAREL_DERIVED_SENSORS: tuple[DerivedSensorSpec, ...] = (
     DerivedSensorSpec(
+        key="ambient_temp_filtered",
+        name="Filtered Ambient Temperature",
+        value_fn=lambda data: get_float(data, "ambient_temp_filtered")
+        if get_float(data, "ambient_temp_filtered") is not None
+        else get_float(data, "ambient_temp"),
+        unit="°C",
+        device_class="temperature",
+        state_class="measurement",
+        suggested_display_precision=1,
+        description=(
+            "Outdoor temperature with defrost heat spikes filtered out: freezes the last valid "
+            "ambient reading during defrost and for up to 7 minutes of fan runtime afterward."
+        ),
+        formula="ambient_temp held while defrost_active or within 7 min cooldown",
+    ),
+    DerivedSensorSpec(
+        key="ambient_temp_filtered_enhanced",
+        name="Filtered Ambient Temperature (Enhanced)",
+        value_fn=lambda data: get_float(data, "ambient_temp_filtered_enhanced")
+        if get_float(data, "ambient_temp_filtered_enhanced") is not None
+        else get_float(data, "ambient_temp"),
+        unit="°C",
+        device_class="temperature",
+        state_class="measurement",
+        suggested_display_precision=1,
+        description=(
+            "Outdoor temperature with both defrost and idle/standby heat-soak spikes filtered out "
+            "while still tracking real downward cooling."
+        ),
+        formula="ambient_temp held on upward spikes while defrost_active or fan_off",
+    ),
+    DerivedSensorSpec(
+        key="operating_state",
+        name="Operating State",
+        value_fn=_compute_carel_operating_state,
+        unit=None,
+        device_class="enum",
+        state_class="none",
+        options=OPERATING_STATE_OPTIONS,
+        description=(
+            "Human-readable CAREL operating state derived from alarm, power, 4-way valve defrost, "
+            "compressor, heater, and active run mode."
+        ),
+        formula="priority(alarm -> off -> defrost -> compressor/heater run_mode -> idle)",
+    ),
+    DerivedSensorSpec(
         key="water_delta_t",
         name="Water Delta T",
-        value_fn=_compute_water_delta_t,
+        value_fn=lambda data: compute_diff(data, "outlet_temp", "inlet_temp"),
         unit="°C",
         device_class="temperature",
         state_class="measurement",
@@ -150,7 +321,7 @@ CAREL_DERIVED_SENSORS: tuple[DerivedSensorSpec, ...] = (
         state_class="measurement",
         suggested_display_precision=1,
         description="Interpolated heating target from the 4-point CAREL ECO weather curve.",
-        formula="piecewise_linear(ambient_temp, eco_heat_x1..x4, eco_heat_y1..y4)",
+        formula="piecewise_linear(ambient_temp_filtered_enhanced, eco_heat_x1..x4, eco_heat_y1..y4)",
     ),
     DerivedSensorSpec(
         key="eco_cooling_setpoint",
@@ -161,7 +332,7 @@ CAREL_DERIVED_SENSORS: tuple[DerivedSensorSpec, ...] = (
         state_class="measurement",
         suggested_display_precision=1,
         description="Interpolated cooling target from the 4-point CAREL ECO weather curve.",
-        formula="piecewise_linear(ambient_temp, eco_cool_x1..x4, eco_cool_y1..y4)",
+        formula="piecewise_linear(ambient_temp_filtered_enhanced, eco_cool_x1..x4, eco_cool_y1..y4)",
     ),
     DerivedSensorSpec(
         key="eco_hotwater_setpoint",
@@ -172,7 +343,107 @@ CAREL_DERIVED_SENSORS: tuple[DerivedSensorSpec, ...] = (
         state_class="measurement",
         suggested_display_precision=1,
         description="Interpolated hot water target from the 4-point CAREL ECO weather curve.",
-        formula="piecewise_linear(ambient_temp, eco_hw_x1..x4, eco_hw_y1..y4)",
+        formula="piecewise_linear(ambient_temp_filtered_enhanced, eco_hw_x1..x4, eco_hw_y1..y4)",
+    ),
+    DerivedSensorSpec(
+        key="compressor_last_run_duration",
+        name="Compressor Last Run Duration",
+        value_fn=lambda data: get_float(data, "compressor_last_run_duration"),
+        unit="min",
+        device_class="duration",
+        state_class="measurement",
+        suggested_display_precision=1,
+        description=(
+            "Live duration of the active compressor cycle in minutes, or the held duration of the "
+            "most recently completed cycle (tracked since HA startup)."
+        ),
+        formula="(now - compressor_start_ts) / 60",
+    ),
+    DerivedSensorSpec(
+        key="defrost_last_duration",
+        name="Last Defrost Duration",
+        value_fn=lambda data: get_float(data, "defrost_last_duration"),
+        unit="min",
+        device_class="duration",
+        state_class="measurement",
+        suggested_display_precision=1,
+        description=(
+            "Live duration of the active defrost cycle in minutes, or the held duration of the "
+            "last completed defrost (tracked since HA startup)."
+        ),
+        formula="(now - defrost_start_ts) / 60",
+    ),
+    DerivedSensorSpec(
+        key="defrost_last_interval",
+        name="Defrost Interval",
+        value_fn=lambda data: get_float(data, "defrost_last_interval"),
+        unit="min",
+        device_class="duration",
+        state_class="measurement",
+        suggested_display_precision=1,
+        description=(
+            "Elapsed minutes since the previous defrost ended, or the held interval between "
+            "consecutive defrosts while defrosting (tracked since HA startup)."
+        ),
+        formula="(now - last_defrost_end_ts) / 60",
+    ),
+    DerivedSensorSpec(
+        key="defrost_count_24h",
+        name="Defrost Count (24h)",
+        value_fn=lambda data: get_int(data, "defrost_count_24h"),
+        unit=None,
+        device_class=None,
+        state_class="measurement",
+        suggested_display_precision=0,
+        description="Number of defrost cycles observed over the rolling 24-hour window.",
+        formula="count(defrost_active intervals overlapping [now - 24h, now])",
+    ),
+    DerivedSensorSpec(
+        key="defrost_time_24h",
+        name="Defrost Time (24h)",
+        value_fn=lambda data: get_float(data, "defrost_time_24h"),
+        unit="min",
+        device_class="duration",
+        state_class="measurement",
+        suggested_display_precision=1,
+        description="Total defrost duration in minutes over the rolling 24-hour window.",
+        formula="sum(defrost_active duration overlapping [now - 24h, now]) / 60",
+    ),
+    DerivedSensorSpec(
+        key="compressor_starts_24h",
+        name="Compressor Starts (24h)",
+        value_fn=lambda data: get_int(data, "compressor_starts_24h"),
+        unit=None,
+        device_class=None,
+        state_class="measurement",
+        suggested_display_precision=0,
+        description="Number of compressor run cycles observed over the rolling 24-hour window.",
+        formula="count(compressor intervals overlapping [now - 24h, now])",
+    ),
+    DerivedSensorSpec(
+        key="heaters_time_24h",
+        name="Electric Heaters Time (24h)",
+        value_fn=lambda data: get_float(data, "heaters_time_24h"),
+        unit="min",
+        device_class="duration",
+        state_class="measurement",
+        suggested_display_precision=1,
+        description="Total backup electric heater runtime in minutes over the rolling 24-hour window.",
+        formula="sum(electric_heater overlapping [now - 24h, now]) / 60",
+    ),
+    DerivedSensorSpec(
+        key="coil_ambient_delta",
+        name="Coil-Ambient Temperature Delta",
+        value_fn=_compute_carel_coil_ambient_delta,
+        unit="°C",
+        device_class="temperature",
+        state_class="measurement",
+        suggested_display_precision=1,
+        description=(
+            "Non-negative temperature difference between filtered outdoor air and evaporator coil "
+            "(0.0 °C during defrost or when coil >= ambient). Rising values indicate frost accumulation."
+        ),
+        formula="0.0 if defrost else max(0.0, ambient_temp_filtered_enhanced - coil_temp)",
     ),
 )
 
@@ -201,6 +472,10 @@ def _decode_alarm_bits(bits: list[bool]) -> tuple[bool, str, list[str]]:
 
 class CarelController(ControllerBase):
     """CAREL controller driver for SPRSUN DC Inverter heat pumps (CGK0x0V2 / CGK025-060V3L)."""
+
+    def __init__(self) -> None:
+        """Initialize CAREL controller and stateful derived-sensor tracker."""
+        self._derived_tracker = CarelDerivedTracker()
 
     @property
     def name(self) -> str:
@@ -265,16 +540,29 @@ class CarelController(ControllerBase):
         """Return CAREL calculated/derived sensor specifications."""
         return CAREL_DERIVED_SENSORS
 
+    def get_derived_binary_sensors(self) -> tuple[BinarySensorSpec, ...]:
+        """Return CAREL calculated/derived binary sensor specifications."""
+        return CAREL_DERIVED_BINARY_SENSORS
+
     def compute_derived_data(
         self,
         data: Mapping[str, Any],
         now: float | None = None,
     ) -> dict[str, Any]:
         """Compute CAREL derived sensor values from coordinator data."""
-        return {
-            spec.key: spec.value_fn(data)
-            for spec in CAREL_DERIVED_SENSORS
-        }
+        return self._derived_tracker.compute(data, now=now)
+
+    def export_derived_state(self, now: float | None = None) -> dict[str, Any] | None:
+        """Export rolling 24h derived tracker state for persistence."""
+        return self._derived_tracker.export_state(now=now)
+
+    def restore_derived_state(
+        self,
+        state: Mapping[str, Any],
+        now: float | None = None,
+    ) -> None:
+        """Restore rolling 24h derived tracker state from persistent storage."""
+        self._derived_tracker.restore_state(state, now=now)
 
     def has_rw_data(self, data: Mapping[str, Any]) -> bool:
         """Verify core CAREL RW registers and power coil were loaded."""
