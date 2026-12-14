@@ -42,6 +42,7 @@ def _collect_controller_specs(controller: ControllerBase) -> list[tuple[str, str
         ("sensor", controller.get_derived_sensors()),
         ("binary_sensor", controller.get_binary_sensors()),
         ("binary_sensor", controller.get_expert_binary_sensors()),
+        ("binary_sensor", controller.get_derived_binary_sensors()),
         ("number", controller.get_numbers()),
         ("number", controller.get_expert_numbers()),
         ("select", controller.get_selects()),
@@ -192,10 +193,14 @@ def build_dashboard_context(
             key = uid[len(unique_prefix) :]
             entities[f"{domain}:{key}"] = entity_id
 
+    derived_pairs = (
+        [("sensor", spec.key) for spec in controller.get_derived_sensors()]
+        + [("binary_sensor", spec.key) for spec in controller.get_derived_binary_sensors()]
+    )
     derived_entity_ids = [
-        entities[f"sensor:{spec.key}"]
-        for spec in controller.get_derived_sensors()
-        if f"sensor:{spec.key}" in entities
+        entities[f"{domain}:{key}"]
+        for domain, key in derived_pairs
+        if f"{domain}:{key}" in entities
     ]
     expert_pairs = (
         [("sensor", s.key) for s in controller.get_expert_sensors()]
