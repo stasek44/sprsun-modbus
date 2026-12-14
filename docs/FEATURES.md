@@ -14,7 +14,7 @@ All controls, telemetry sensors, diagnostics, and optional expert configuration 
 
 - **Fast Telemetry (every `scan_interval`):**
   - **CHICO:** 1 contiguous read (`0x0000–0x0031`, 49 sensors + 49 binary status/alarm sensors).
-  - **CAREL:** Fast RO batches (`DI 0..12`, `DI 178..183`, `Holding 188..217`, optional `Holding 333..335`, `Coil 40`, and aggregated alarms `DI 13..177`).
+  - **CAREL:** Fast RO batches (`DI 0..12`, `DI 178..183`, `Holding 188..217`, optional `Holding 333..335` and `364..371` working hours, `Coil 40`, and aggregated alarms `DI 13..177`).
   - Automatic exponential backoff up to `300s` when the gateway or unit is offline, with instant recovery on the first successful poll.
 - **RW & Expert Batches (startup + every 20 cycles):**
   - Batched reads skip unmapped `Invalid` gaps (`<= 62` registers per batch) and use `INTER_WRITE_DELAY` (`0.08s`) between writes for safe EEPROM commits.

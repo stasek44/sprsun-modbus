@@ -118,7 +118,9 @@ class TestCarelDetectionAndPolling(unittest.TestCase):
         telemetry[195 - 188] = 465    # hotwater_temp = 46.5 °C
         telemetry[196 - 188] = 65456  # coil_temp = -80 -> -8.0 °C (INT16)
         telemetry[197 - 188] = 512    # fan_output = 51.2 %
-        telemetry[200 - 188] = 440    # fan1_rpm_feedback = 440 rpm
+        telemetry[199 - 188] = 608    # fan1_rpm_out = 608 rpm
+        telemetry[200 - 188] = 0      # fan2_rpm_feedback = 0 rpm (1-fan unit)
+        telemetry[202 - 188] = 611    # fan1_rpm_feedback = 611 rpm
         telemetry[205 - 188] = 363    # compressor_speed = 36.3 rps
         telemetry[215 - 188] = 1      # unit_run_mode = Heating
         telemetry[216 - 188] = 360    # target_temp = 36.0 °C
@@ -132,6 +134,8 @@ class TestCarelDetectionAndPolling(unittest.TestCase):
                 return _make_reg_res(telemetry)
             if address == 333 and count == 3:
                 return _make_reg_res([12, 230, 55])  # 1200 W, 230 V, 5.5 A
+            if address == 364 and count == 8:
+                return _make_reg_res([0, 494, 0, 461, 0, 428, 0, 4])  # WorkingHours (UINT32 BE)
             if address == 0 and count == 16:
                 return _make_reg_res(rw_core)
             if address == 323 and count == 7:
@@ -178,9 +182,16 @@ class TestCarelDetectionAndPolling(unittest.TestCase):
         self.assertAlmostEqual(data["ambient_temp"], -5.0)
         self.assertAlmostEqual(data["coil_temp"], -8.0)
         self.assertAlmostEqual(data["discharge_pressure"], 14.2)
+        self.assertEqual(data["fan1_rpm_out"], 608)
+        self.assertEqual(data["fan1_rpm_feedback"], 611)
+        self.assertEqual(data["fan2_rpm_feedback"], 0)
         self.assertEqual(data["bldc_power"], 1200)
         self.assertEqual(data["bldc_voltage"], 230)
         self.assertAlmostEqual(data["bldc_current"], 5.5)
+        self.assertEqual(data["pump_working_hours"], 494)
+        self.assertEqual(data["compressor_working_hours"], 461)
+        self.assertEqual(data["fan_working_hours"], 428)
+        self.assertEqual(data["three_way_valve_working_hours"], 4)
         self.assertAlmostEqual(data["aux_heat_ambient_setpoint"], -5.0)
         self.assertTrue(data["unit_on"])
         self.assertTrue(data["compressor_running"])

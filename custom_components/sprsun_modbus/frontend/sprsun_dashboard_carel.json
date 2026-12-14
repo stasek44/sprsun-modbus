@@ -612,6 +612,26 @@
               "type": "tile",
               "entity": "[[ent:sensor:discharge_superheat]]",
               "name": "[[t:discharge_superheat]]"
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:sensor:pump_working_hours]]",
+              "icon": "mdi:clock-outline"
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:sensor:compressor_working_hours]]",
+              "icon": "mdi:clock-outline"
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:sensor:fan_working_hours]]",
+              "icon": "mdi:clock-outline"
+            },
+            {
+              "type": "tile",
+              "entity": "[[ent:sensor:three_way_valve_working_hours]]",
+              "icon": "mdi:clock-outline"
             }
           ]
         },
