@@ -25,11 +25,12 @@ custom_components/sprsun_modbus/
     ├── base.py                     # ControllerBase abstract class, climate, derived & opt-in expert interfaces
     ├── models.py                   # RegisterSpace, DataType, WordOrder, entity specs (`DerivedSensorSpec`, `is_expert`), codecs
     ├── modbus_helpers.py           # Shared batch reader (FC 0x01/0x02/0x03/0x04) and spec decoder
-    ├── chico_derived.py            # CHICO derived sensor specs & ChicoDerivedTracker (defrost filter, durations)
+    ├── derived_common.py           # Shared ambient filters, cycle duration & 24h rolling window trackers
+    ├── chico_derived.py            # CHICO derived sensor specs & ChicoDerivedTracker
     ├── chico_registers.py          # Declarative CHICO register map (core + 336 expert sensors + opt-in writes)
     ├── chico.py                    # ChicoController driver & batched RW polling (`CHICO_RW_BATCHES`)
-    ├── carel_registers.py          # Declarative CAREL register/DI/coil/alarm map (core + opt-in expert)
-    └── carel.py                    # CarelController driver, Coil 40 mode-switch safety & ECO derived sensors
+    ├── carel_registers.py          # Declarative CAREL register/DI/coil/alarm map (core + opt-in derived/expert)
+    └── carel.py                    # CarelController driver, Coil 40 mode-switch safety, CarelDerivedTracker & defrost tracking
 ```
 
 ## Supported Modbus Spaces & Types
@@ -50,7 +51,7 @@ custom_components/sprsun_modbus/
   - `ControllerBase` defines `get_expert_sensors()`, `get_expert_binary_sensors()`, `get_expert_numbers()`, `get_expert_selects()`, `get_expert_switches()`, and `get_derived_sensors()`, returning `()` by default so non-CHICO drivers need no boilerplate.
   - When `enable_expert_writes=False` (default), `sensor.py`, `binary_sensor.py`, `number.py`, `select.py`, and `switch.py` register only the `149` core entities — zero expert RO or RW entities clutter the entity registry.
   - When `enable_expert_writes=True`, `sensor.py` and `binary_sensor.py` add the `353` RO expert diagnostics (`336` sensors + `17` binary sensors, keeping `enabled_default=False` to avoid duplicating writable controls), while `number.py`, `select.py`, and `switch.py` add the `337` confirmed writable `Config` controls (`322` numbers in `NumberMode.BOX`, `2` selects, `13` switches). Dangerous registers/bits (e.g. `parameters_reset_flag` at `0x0033` bit 6) and unconfirmed PDF `Invalid` gaps (`writable=False`) remain non-writable.
-  - When `enable_derived_sensors=True`, `sensor.py` registers the `17` controller-calculated `SPRSUNDerivedSensor` entities (enabled by default once opted in), with rolling 24h interval state persisted across restarts via `Store`.
+  - When `enable_derived_sensors=True`, `sensor.py` and `binary_sensor.py` register the controller-calculated `SPRSUNDerivedSensor` and derived `binary_sensor` entities (`19` sensors on CHICO; `15` sensors + `1` inferred `defrost_active` binary sensor on CAREL), with rolling 24h interval state persisted across restarts via `Store`.
 - **Masked Read-Modify-Write & Offset Codecs:**
   - Registers sharing a word with adjacent fields or upper-byte flags — including primary setpoints `P01`/`P02`/`P04` (`0x00CA–0x00CC`) and Timeband temperature setpoints (`0x01A4–0x01AC`) using `bit_mask=0xFF` (`0x00FF`) — route through `async_write_masked_register()` -> `_sync_write_masked_register()`, reading the live 16-bit word, masking only target bits, writing back with `INTER_WRITE_DELAY`, and storing the scaled `cached_value`.
   - Signed (`INT16`) and offset-encoded (`raw_offset`, such as `F02`/`F03` with `+250` raw offset) single-register writes encode via `encode_registers()` and pass explicit `cached_value`.

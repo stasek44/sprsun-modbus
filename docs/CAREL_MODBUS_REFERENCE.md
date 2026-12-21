@@ -42,7 +42,7 @@
 
 ---
 
-## Fast Telemetry (Holding `188–217`, `333–335` & Discrete Inputs `0–12`, `178–183`)
+## Fast Telemetry (Holding `188–217`, `333–335`, `364–371` & Discrete Inputs `0–12`, `178–183`)
 
 | Space | 0-based Addr | Modbus Addr | Key | Type | Scale / Unit |
 | :--- | :---: | :---: | :--- | :---: | :--- |
@@ -50,15 +50,27 @@
 | Holding | `193–194` | `40194–40195` | `discharge_pressure`, `suction_pressure` | `INT16` | `0.1 bar` |
 | Holding | `195–196` | `40196–40197` | `hotwater_temp`, `coil_temp` | `INT16` | `0.1 °C` |
 | Holding | `197–198` | `40198–40199` | `fan_output`, `pump_output` | `INT16` | `0.1 %` |
-| Holding | `199–202` | `40200–40203` | `fan1_rpm_out`, `fan1_rpm_feedback`, `fan2_rpm_out`, `fan2_rpm_feedback` | `UINT16` | `1 rpm` |
+| Holding | `199–202` | `40200–40203` | `fan1_rpm_out` (`199`), `fan2_rpm_feedback` (`200`), `fan2_rpm_out` (`201`), `fan1_rpm_feedback` (`202`) | `UINT16` | `1 rpm` |
 | Holding | `203–205` | `40204–40206` | `compressor_request` (`%`), `compressor_actual_cap` (`%`), `compressor_speed` (`rps`) | `INT16` | `0.1` |
 | Holding | `206–211` | `40207–40212` | `evap_temp`, `eev_opening` (`1 steps`), `discharge_superheat`, `bldc_status` (`0..2`), `eev_protection` (`0..5`), `suction_superheat` | `INT16` / `UINT16` | `0.1` / `1` |
 | Holding | `215–217` | `40216–40218` | `unit_run_mode` (`0..2`), `target_temp` (`0.1 °C`), `unit_status` (`0..10`) | `UINT16` / `INT16` | — |
 | Holding | `333–335` | `40334–40336` | `bldc_power` (`*100 W`), `bldc_voltage` (`1 V`), `bldc_current` (`0.1 A`) | `INT16` / `UINT16` | Optional batch |
+| Holding | `364–371` | `40365–40372` | `pump_working_hours`, `compressor_working_hours`, `fan_working_hours`, `three_way_valve_working_hours` | `UINT32` (BE) | `1 h` (Optional batch) |
 | DI | `0–4` | `10001–10005` | `unit_on`, `flow_switch`, `linkage_switch`, `ac_linkage_switch`, `phase_switch` | `BOOL` | Active-high |
-| DI | `5–12` | `10006–10013` | `DO1–DO7`, `DO9` (Fan High/Low, 4-Way Valve, Pump, Chassis/Crank Heater, 3-Way Valve, Backup Heater) | `BOOL` | Active-high |
+| DI | `5–12` | `10006–10013` | `DO1–DO7`, `DO9` (`DO1` Heating Heater/Fan High, `DO2` Aux/Fan Low, 4-Way Valve, Pump, Chassis/Crank Heater, 3-Way Valve, Backup Heater) | `BOOL` | Active-high |
 | DI | `178–183` | `10179–10184` | `pump_running`, `compressor_running`, `fan_running`, `cooling_linkage`, `heating_linkage`, `terminal_pump` | `BOOL` | Active-high |
 | DI | `13–177` | `10014–10178` | Alarms `AL001`–`AL155`, `AL165`–`AL174` | `BOOL` | Aggregated into `alarm_active` + `active_alarms` (with `alarms` attribute) |
+
+---
+
+## Opt-In Derived Sensors & Inferred Defrost (`enable_derived_sensors=True`)
+
+CAREL controllers do not expose a dedicated hardware defrost coil/DI register in the verified OEM register map. When **Enable Derived / Calculated Sensors** is turned on, `CarelController` exposes `15` derived sensors plus `1` derived `binary_sensor` (`defrost_active`):
+
+- **Inferred Defrost (`defrost_active`):** Active when `DI 7` (`four_way_valve`) is `ON`, the compressor is running (`DI 179` or `Holding 205 > 0`), and the unit is operating in Heating/DHW (`Holding 215` in `{1, 2}` or `Holding 0` in `{1, 2, 4}`).
+- **Operating State & Filtered Outdoor Temp:** `operating_state`, `ambient_temp_filtered`, `ambient_temp_filtered_enhanced`, `coil_ambient_delta`, and `water_delta_t`.
+- **Defrost & Cycle Counters (persisted across HA restarts):** `defrost_last_duration`, `defrost_last_interval`, `defrost_count_24h`, `defrost_time_24h`, `compressor_last_run_duration`, `compressor_starts_24h`, and `heaters_time_24h` (via `DI 12`).
+- **ECO Weather Curve Targets:** `eco_heating_setpoint`, `eco_cooling_setpoint`, and `eco_hotwater_setpoint`.
 
 ---
 
